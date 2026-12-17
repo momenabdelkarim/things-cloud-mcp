@@ -139,7 +139,7 @@ THINGS_MCP_URL=https://things-cloud-mcp-ro.<subdomain>.workers.dev/mcp ./executo
 The script does four things:
 
 1. Checks that `executor apps framework` matches the pinned `apps` version.
-2. Stages `index.ts` and `package.json` in a temporary directory, with a generated `config.ts` that holds your URL. The repo only has a placeholder.
+2. Stages `index.ts`, `package.json` and the git-tracked agent skill files under `skills/` (`skills/things-read-only/SKILL.md`) in a temporary directory, with a generated `config.ts` that holds your URL. The repo only has a placeholder. Untracked, Git-ignored and hidden files under `skills/` are never staged; the script refuses to deploy if `skills/` contains an untracked file (`git add` or delete it first) or a symlink.
 3. Typechecks the staged copy.
 4. Runs `executor apps create` (first run) and `executor apps deploy`.
 

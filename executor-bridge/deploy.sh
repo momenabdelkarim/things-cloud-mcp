@@ -43,6 +43,35 @@ fi
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 cp index.ts package.json "$STAGE/"
+# Packaged agent skills (skills/<name>/SKILL.md): defineApp loads them because index.ts declares
+# no explicit `skills`. Only git-tracked, regular, non-hidden files are copied, so untracked and
+# Git-ignored files never reach the upload. An untracked file under skills/ is refused (git add or
+# delete it), and so is any symlink, so nothing outside skills/ can be uploaded.
+if [ -d skills ]; then
+  if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "deploy.sh stages only git-tracked skill files; run it from a git checkout of this repository." >&2
+    exit 1
+  fi
+  if [ -n "$(find skills -type l -print -quit)" ]; then
+    echo "executor-bridge/skills contains a symlink; refusing to deploy." >&2
+    exit 1
+  fi
+  UNTRACKED_SKILLS="$(git ls-files --others --exclude-standard -- skills)"
+  if [ -n "$UNTRACKED_SKILLS" ]; then
+    echo "Untracked files under executor-bridge/skills would not be deployed:" >&2
+    printf '%s\n' "$UNTRACKED_SKILLS" | sed 's/^/  /' >&2
+    echo "Add them with 'git add' (or delete them), then deploy again." >&2
+    exit 1
+  fi
+  while IFS= read -r -d '' file; do
+    case "$file" in
+      .*|*/.*) continue ;;
+    esac
+    [ -f "$file" ] && [ ! -L "$file" ] || { echo "Refusing to stage $file: not a regular file." >&2; exit 1; }
+    mkdir -p "$STAGE/$(dirname "$file")"
+    cp "$file" "$STAGE/$file"
+  done < <(git ls-files -z -- skills)
+fi
 node -e 'process.stdout.write("export const THINGS_MCP_URL: string = " + JSON.stringify(process.argv[1]) + ";\n")' "$THINGS_MCP_URL" >"$STAGE/config.ts"
 cp tsconfig.json "$STAGE/tsconfig.json"
 ln -s "$PWD/node_modules" "$STAGE/node_modules"
