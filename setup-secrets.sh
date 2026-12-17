@@ -103,11 +103,22 @@ echo
 echo "── 5/5  Warm-up (optional) ──"
 echo "The first tool call downloads and parses your whole Things history (can take minutes on a big account)."
 if yes_no "Run one read-only call (things_find_areas) now so later calls are fast?"; then
-  read -r -p "  Worker /mcp URL (https://things-cloud-mcp.<subdomain>.workers.dev/mcp): " URL_VALUE
+  read -r -p "  Worker /mcp URL (https://things-cloud-mcp-ro.<subdomain>.workers.dev/mcp): " URL_VALUE
   if [ -z "$TOKEN" ]; then
     read -r -s -p "  MCP bearer token (hidden): " TOKEN
     echo
   fi
+  # New secrets take a few seconds to reach every Cloudflare isolate; until then
+  # /mcp can still answer 503 server_not_configured. Wait for an authenticated ping.
+  echo "  Waiting for the new secrets to propagate…"
+  for _ in $(seq 1 30); do
+    code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL_VALUE" \
+      -H @<(printf 'Authorization: Bearer %s\nContent-Type: application/json\n' "$TOKEN") \
+      --data '{"jsonrpc":"2.0","id":0,"method":"ping"}' || true)"
+    [ "$code" = 200 ] && break
+    sleep 2
+  done
+  [ "$code" = 200 ] || echo "  /mcp still answers $code (401: wrong token; 503: secrets not live yet). Trying anyway."
   echo "  Calling things_find_areas (waits up to 6 minutes)…"
   curl -sS --max-time 360 -X POST "$URL_VALUE" \
     -H @<(printf 'Authorization: Bearer %s\nContent-Type: application/json\n' "$TOKEN") \
@@ -118,4 +129,4 @@ unset TOKEN
 
 echo
 echo "Next: deploy the Executor bridge (see README, 'Executor bridge'):"
-echo "  THINGS_MCP_URL=https://things-cloud-mcp.<subdomain>.workers.dev/mcp ./executor-bridge/deploy.sh"
+echo "  THINGS_MCP_URL=https://things-cloud-mcp-ro.<subdomain>.workers.dev/mcp ./executor-bridge/deploy.sh"

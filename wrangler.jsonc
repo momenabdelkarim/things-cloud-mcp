@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "things-cloud-mcp",
+  "name": "things-cloud-mcp-ro",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
   // No account_id here: wrangler uses the logged-in account (or CLOUDFLARE_ACCOUNT_ID).

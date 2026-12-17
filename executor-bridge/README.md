@@ -13,7 +13,7 @@ An [Executor](https://executor.sh) app that imports the read-only Things Worker 
 ```bash
 npm ci && npm run check                       # strict tsc --noEmit
 executor apps login
-THINGS_MCP_URL=https://things-cloud-mcp.<subdomain>.workers.dev/mcp ./deploy.sh
+THINGS_MCP_URL=https://things-cloud-mcp-ro.<subdomain>.workers.dev/mcp ./deploy.sh
 ```
 
 Then link the app account in the Executor dashboard and keep App access at "Only me". See the top-level README, section "Executor bridge".

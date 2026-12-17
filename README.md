@@ -24,7 +24,7 @@ This fork is deliberately small:
 | Large queries | `things_find_tasks status=completed` returns the whole logbook | `things_find_tasks` / `things_find_projects` paginate: `limit` (default 50, max 200), `offset`, plus `total`, `returned`, `hasMore` and `nextOffset` |
 | Tools | 23 (10 read, 13 write) | 10 read-only |
 | Static site, custom domain | `public/`, `thingscloudmcp.com` | Removed |
-| CPU limit | `limits.cpu_ms: 300000` | Kept (Workers Paid), for the first full sync |
+| CPU limit | `limits.cpu_ms: 300000` | Kept (Workers Paid), for the first full sync; `./deploy.sh --free` drops it on Workers Free |
 
 The sync engine (`src/things.ts`, `src/session.ts`) is upstream's, with four changes. Keys are masked. Writes are gated. A failed save to storage now drops the in-memory graph, so the next call reloads from SQLite and catches up. `own-history-keys` now sends the `Password` header, as the Go SDK does. It is used only by `things_diagnose`.
 
@@ -70,7 +70,7 @@ Source: `src/index.ts` (Durable Object and entry), `src/http.ts` (routes and MCP
 
 ## Setup
 
-Prerequisites: Node 20+, a Cloudflare account on **Workers Paid** (needed for `limits.cpu_ms`), and `npx wrangler login`. For the bridge you also need the [Executor](https://executor.sh) CLI (`executor apps login`).
+Prerequisites: Node 20+, a Cloudflare account and `npx wrangler login`. **Workers Paid** is recommended: `limits.cpu_ms: 300000` gives the first full sync of a large history room, and Workers Free rejects that setting (API error 100328). On Free, deploy with `./deploy.sh --free`, which deploys a generated copy of `wrangler.jsonc` without `limits`. If the first sync then fails with an exceeded-CPU error, upgrade and rerun `./deploy.sh`. For the bridge you also need the [Executor](https://executor.sh) CLI (`executor apps login`).
 
 ### 1. Deploy the Worker
 
@@ -78,9 +78,12 @@ Prerequisites: Node 20+, a Cloudflare account on **Workers Paid** (needed for `l
 git clone https://github.com/momenabdelkarim/things-cloud-mcp && cd things-cloud-mcp
 npm ci && (cd executor-bridge && npm ci)
 ./deploy.sh        # typecheck + tests + wrangler deploy + unauthenticated smoke test
+# ./deploy.sh --free   on Workers Free (no limits.cpu_ms)
 ```
 
 Until the secrets are set, `/mcp` answers 503. `wrangler.jsonc` contains no account ID, secrets or private URLs. Wrangler uses the account you are logged in to.
+
+The Worker is named `things-cloud-mcp-ro`, so deploying it never replaces an existing deployment of upstream or of an earlier variant (those used `things-mcp` or `things-cloud-mcp`, with D1 and OAuth). Once this one works, retire the old one deliberately: `npx wrangler delete --name <old-name>`, then its D1 database (`npx wrangler d1 delete <db>`). The data in its Durable Objects is lost when the Worker is deleted.
 
 ### 2. Set the secrets (morning steps)
 
@@ -109,7 +112,7 @@ Secrets take effect at once, with no redeploy. To set them by hand: `npx wrangle
 Check it by hand:
 
 ```bash
-URL=https://things-cloud-mcp.<subdomain>.workers.dev
+URL=https://things-cloud-mcp-ro.<subdomain>.workers.dev
 curl -s $URL/health                                   # {"ok":true,"mode":"read-only"}
 curl -s -o /dev/null -w '%{http_code}\n' -X POST $URL/mcp   # 401
 curl -s $URL/mcp -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") \
@@ -129,7 +132,7 @@ Deploy it:
 
 ```bash
 executor apps login
-THINGS_MCP_URL=https://things-cloud-mcp.<subdomain>.workers.dev/mcp ./executor-bridge/deploy.sh
+THINGS_MCP_URL=https://things-cloud-mcp-ro.<subdomain>.workers.dev/mcp ./executor-bridge/deploy.sh
 # later deploys: EXECUTOR_APP_ID=<printed id> THINGS_MCP_URL=... ./executor-bridge/deploy.sh
 ```
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deploy the Executor app that bridges to the read-only Things Worker.
 #
-#   THINGS_MCP_URL=https://things-cloud-mcp.<subdomain>.workers.dev/mcp ./executor-bridge/deploy.sh
+#   THINGS_MCP_URL=https://things-cloud-mcp-ro.<subdomain>.workers.dev/mcp ./executor-bridge/deploy.sh
 #
 # Later deploys of the same app:
 #   EXECUTOR_APP_ID=<id printed on first run> THINGS_MCP_URL=... ./executor-bridge/deploy.sh
@@ -14,7 +14,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-: "${THINGS_MCP_URL:?Set THINGS_MCP_URL to the Worker endpoint, e.g. https://things-cloud-mcp.<subdomain>.workers.dev/mcp}"
+: "${THINGS_MCP_URL:?Set THINGS_MCP_URL to the Worker endpoint, e.g. https://things-cloud-mcp-ro.<subdomain>.workers.dev/mcp}"
 if ! [[ "$THINGS_MCP_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/mcp$ ]]; then
   echo "THINGS_MCP_URL must look like https://<host>/mcp" >&2
   exit 1
