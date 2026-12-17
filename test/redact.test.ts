@@ -5,8 +5,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Session } from "../src/session";
 import { ownerCallTool, NOT_CONFIGURED } from "../src/owner";
-import { Redactor, maskSecret, maskEmail } from "../src/redact";
-import { setup, Fake, MemStore, TASK } from "./fake";
+import { Redactor, maskSecret, maskEmail, scrubHistoryPaths } from "../src/redact";
+import { APIError } from "../src/things";
+import { setup, Fake, MemStore, TASK, task } from "./fake";
 
 const HISTORY_KEY = "9f3c2a7e-41b8-4d6e-a0c5-7b1e2d3f4a5b";
 const EMAIL = "owner.person@example.com";
@@ -45,7 +46,7 @@ test("session.ts: a history lookup failure after Verify reports a masked history
   try {
     const r = await session.callTool(EMAIL, PASSWORD, "things_find_areas", {});
     assert.ok(r.error, "expected an error");
-    assert.match(r.error!, /^login: get authoritative history 9f3c\.\.\.4a5b: things cloud: 500/);
+    assert.match(r.error!, /^login: get authoritative history 9f3c\.\.\.4a5b: things cloud: HTTP 500$/);
     assertClean(r.error!);
   } finally {
     fake.stop();
@@ -180,6 +181,110 @@ test("a failed persist drops the in-memory graph; the next call reloads and catc
     // Storage caught up too: a fresh session (an evicted object) sees the rename.
     assert.equal(JSON.parse(store.rows.get(`task|${TASK}`)!).title, "Renamed on the Mac");
     assert.equal(store.meta!.cursor.loadedServerIndex, fake.maps.length);
+  } finally {
+    fake.stop();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Regressions for the independent review (history keys through exceptions and
+// upstream headers; successful results; short credentials)
+// ---------------------------------------------------------------------------
+
+test("scrubHistoryPaths redacts any history key in a path, raw or URL-encoded, known or not", () => {
+  const k = "0b1e5c2d-77aa-4f10-9c3e-5d6f7a8b9c0d";
+  assert.equal(scrubHistoryPaths(`GET https://cloud.culturedcode.com/version/1/history/${k}/items?start-index=3`), "GET https://cloud.culturedcode.com/version/1/history/[REDACTED]/items?start-index=3");
+  assert.equal(scrubHistoryPaths(`/VERSION/1/History/${k}`), "/VERSION/1/History/[REDACTED]");
+  assert.equal(scrubHistoryPaths(`x=%2Fversion%2F1%2Fhistory%2F${k}%2Fitems`), "x=%2Fversion%2F1%2Fhistory%2F[REDACTED]%2Fitems");
+  assert.equal(scrubHistoryPaths("no paths here"), "no paths here");
+  // The Redactor applies it to every string, with no key registered.
+  assert.equal(new Redactor().text(`at /version/1/history/${k}/commit`), "at /version/1/history/[REDACTED]/commit");
+  assert.deepEqual(new Redactor().json({ [`/version/1/history/${k}`]: [`/version/1/history/${k}`] }), { "/version/1/history/[REDACTED]": ["/version/1/history/[REDACTED]"] });
+});
+
+test("short configured credentials are always redacted, and masks are never re-matched", () => {
+  const r = new Redactor().password("pw").historyKey("k9").email("a@b.c");
+  assert.equal(r.text("pw=pw key=k9 mail=a@b.c"), "[REDACTED]=[REDACTED] key=[REDACTED] mail=a***@b.c");
+  // A one-character password must not garble masks written in the same pass.
+  const one = new Redactor().password("D").email("x@y.z");
+  assert.equal(one.text("D x@y.z D"), "[REDACTED] x***@y.z [REDACTED]");
+  // Regex metacharacters in a secret are matched literally.
+  assert.equal(new Redactor().password("a.c|(").text("abc a.c|( x"), "abc [REDACTED] x");
+  // Empty values are ignored (they would match everywhere).
+  assert.equal(new Redactor().password("").text("unchanged"), "unchanged");
+});
+
+test("APIError never carries the reason phrase or an arbitrary Things-Response header", () => {
+  const k = "0b1e5c2d-77aa-4f10-9c3e-5d6f7a8b9c0d";
+  const e = new APIError(500, `history ${k}`);
+  assert.equal(e.message, "things cloud: HTTP 500 (other)");
+  assert.equal(e.status, 500);
+  assert.ok(!e.message.includes(k));
+  assert.equal(new APIError(409, "OutdatedAncestor").message, "things cloud: HTTP 409 (OutdatedAncestor)");
+  assert.equal(new APIError(404, null).message, "things cloud: HTTP 404");
+});
+
+test("a failed Verify with an unknown history key in Things-Response and the reason phrase never exposes it", async () => {
+  const unknownKey = "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d"; // never seen by the session
+  const { fake, session } = await setup({}, (f) => {
+    secrets(f);
+    f.failVerify = { status: 503, statusText: `Unavailable for ${unknownKey}`, thingsResponse: `AccountIssue history=${unknownKey} /version/1/history/${unknownKey}` };
+  });
+  try {
+    for (const run of [
+      () => session.callTool(EMAIL, PASSWORD, "things_find_tasks", {}),
+      () => ownerCallTool(session, { THINGS_EMAIL: EMAIL, THINGS_PASSWORD: PASSWORD }, "things_show_task", { uuid: TASK }),
+      () => session.runDiagnose(EMAIL, PASSWORD, { maxPages: 1 }),
+    ]) {
+      const r = await run();
+      const text = JSON.stringify(r);
+      assert.ok(r.error, "expected an error: " + text);
+      assert.ok(!text.includes(unknownKey), "unknown history key leaked: " + text);
+      assert.ok(!text.includes(unknownKey.slice(0, 8)), "key fragment leaked: " + text);
+      assert.doesNotMatch(text, /Unavailable for/);
+      assert.match(r.error!, /^login: things cloud: HTTP 503 \(other\)$/);
+      assertClean(text);
+    }
+  } finally {
+    fake.stop();
+  }
+});
+
+test("successful tool results are deep-redacted: things_debug_raw, things_show_task, things_find_tasks", async () => {
+  const otherKey = "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4a5b";
+  const title = `Mail ${EMAIL} pw ${PASSWORD} key ${HISTORY_KEY}`;
+  const note = `Encoded ${encodeURIComponent(EMAIL)} and /version/1/history/${otherKey}/items`;
+  const { fake, session } = await setup({}, secrets);
+  fake.maps[1] = { [TASK]: { t: 0, e: "Task6", p: task(title, { nt: { _t: "tx", t: 1, ch: 0, v: note } }) } };
+  try {
+    const results = {
+      things_debug_raw: await session.callTool(EMAIL, PASSWORD, "things_debug_raw", { uuid: TASK }),
+      things_show_task: await session.callTool(EMAIL, PASSWORD, "things_show_task", { uuid: TASK }),
+      things_find_tasks: await session.callTool(EMAIL, PASSWORD, "things_find_tasks", {}),
+      via_owner: await ownerCallTool(session, { THINGS_EMAIL: EMAIL, THINGS_PASSWORD: PASSWORD }, "things_find_tasks", { contains_text: "mail" }),
+    };
+    for (const [name, r] of Object.entries(results)) {
+      assert.equal(r.error, undefined, `${name}: ${r.error}`);
+      const text = JSON.stringify(r.data);
+      assertClean(text);
+      assert.ok(!text.includes(otherKey), `${name}: unknown history key leaked`);
+      assert.ok(text.includes("o***@example.com") && text.includes("[REDACTED]") && text.includes(MASKED_KEY), `${name}: ${text.slice(0, 300)}`);
+    }
+    assert.equal(results.things_show_task.data.title, `Mail o***@example.com pw [REDACTED] key ${MASKED_KEY}`);
+    assert.equal(results.things_debug_raw.data.tt, `Mail o***@example.com pw [REDACTED] key ${MASKED_KEY}`);
+    assert.equal(results.things_find_tasks.data.items[0].title, `Mail o***@example.com pw [REDACTED] key ${MASKED_KEY}`);
+  } finally {
+    fake.stop();
+  }
+});
+
+test("things_diagnose reports whether the call ran the unbounded initial full sync", async () => {
+  const { fake, session } = await setup({}, secrets);
+  try {
+    const cold = await session.runDiagnose(EMAIL, PASSWORD, { maxPages: 1 });
+    assert.equal(cold.data.server.fullSyncDuringCall, true);
+    const warm = await session.runDiagnose(EMAIL, PASSWORD, { maxPages: 1 });
+    assert.equal(warm.data.server.fullSyncDuringCall, false);
   } finally {
     fake.stop();
   }

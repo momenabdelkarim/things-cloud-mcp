@@ -52,6 +52,7 @@ export class Session {
   private lastWriteAt = 0;
   private chain: Promise<unknown> = Promise.resolve();
   private historyKeys = new Set<string>(); // every key seen, for redaction
+  private fullRebuilds = 0; // for things_diagnose's fullSyncDuringCall
   private timeZone: string;
   private timeZoneSource: "env" | "default" = "default";
 
@@ -73,9 +74,19 @@ export class Session {
     return r;
   }
 
+  // Everything a tool call returns, results as well as errors, is deep-scrubbed:
+  // task titles, notes and raw wire fields are user data and can contain the
+  // email, the password or a history key (things_debug_raw, things_show_task,
+  // things_find_tasks, ...). An exception keeps only the scrubbed message.
   private scrubbed<T extends { data?: any; error?: string }>(email: string, password: string, run: Promise<T>): Promise<T> {
     return run.then(
-      (r) => (r.error !== undefined ? { ...r, error: this.redactor(email, password).text(r.error) } : r),
+      (r) => {
+        const redactor = this.redactor(email, password);
+        const out: T = { ...r };
+        if (r.error !== undefined) out.error = redactor.text(r.error);
+        if (r.data !== undefined) out.data = redactor.json(r.data);
+        return out;
+      },
       (e) => {
         throw new Error(this.redactor(email, password).text(errorMessage(e)));
       },
@@ -129,8 +140,14 @@ export class Session {
   // things_diagnose: the report is returned only to the authenticated caller,
   // never stored. Keys are masked inside diagnose(); the whole report is then
   // scrubbed again for the email, the password and every key seen.
+  //
+  // maxPages bounds only diagnose()'s own step-4 sample fetch. On a cold server
+  // (no cached graph, a new credential, a replaced history) open() and step 7
+  // first run the normal full sync, which is not bounded; the report says so in
+  // server.fullSyncDuringCall.
   runDiagnose(email: string, password: string, opts: { maxPages?: number } = {}): Promise<{ data?: any; error?: string }> {
     return this.scrubbed(email, password, this.serialize(async () => {
+      const rebuildsBefore = this.fullRebuilds;
       try {
         await this.open(email, password);
       } catch (e: any) {
@@ -144,8 +161,8 @@ export class Session {
         maxPages: opts.maxPages,
         onHistoryKey: (k) => this.historyKeys.add(k),
       });
-      report.server = this.describe();
-      return { data: this.redactor(email, password).json(report) };
+      report.server = { ...this.describe(), fullSyncDuringCall: this.fullRebuilds > rebuildsBefore };
+      return { data: report }; // scrubbed() deep-redacts it
     }));
   }
 
@@ -224,6 +241,7 @@ export class Session {
     const meta = this.meta;
     this.persist(() => this.store.replaceAll(meta, state));
     this.lastSyncAt = Date.now();
+    this.fullRebuilds++;
   }
 
   private async syncIfStale(): Promise<void> {

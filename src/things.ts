@@ -122,9 +122,26 @@ function sha1(msg: Uint8Array): Uint8Array {
 
 export class ThingsError extends Error {}
 
+// Fork change: upstream response text (status text, the Things-Response
+// header) is never copied into an error. Things Cloud can echo request data,
+// history keys included, in it. Only the numeric status and one of the known
+// Things-Response reason tokens survive; anything else becomes "other".
+const KNOWN_THINGS_RESPONSES = new Set(["AccountIssue", "OutdatedAncestor", "AbusePrevention"]);
+
+export function thingsResponseReason(header: string | null | undefined): string {
+  const v = (header ?? "").trim();
+  if (v === "") return "";
+  return KNOWN_THINGS_RESPONSES.has(v) ? v : "other";
+}
+
 export class APIError extends ThingsError {
-  constructor(public status: number, statusText: string, public thingsResponse: string) {
-    super(thingsResponse ? `things cloud: ${status} ${statusText} (things-response: ${thingsResponse})` : `things cloud: ${status} ${statusText}`);
+  public thingsResponse: string;
+  constructor(public status: number, thingsResponseHeader: string | null) {
+    const reason = thingsResponseReason(thingsResponseHeader);
+    const code = Number.isInteger(status) ? status : 0;
+    super(reason ? `things cloud: HTTP ${code} (${reason})` : `things cloud: HTTP ${code}`);
+    this.status = code;
+    this.thingsResponse = reason;
   }
 }
 
@@ -199,7 +216,7 @@ export class ThingsClient {
     const resp = await this.request("GET", this.accountPath(), { headers: { Authorization: `Password ${this.password}` } });
     if (resp.status !== 200) {
       if (resp.status === 401) throw new UnauthorizedError();
-      throw new APIError(resp.status, resp.statusText, resp.headers.get("Things-Response") ?? "");
+      throw new APIError(resp.status, resp.headers.get("Things-Response"));
     }
     let v: any = {};
     try {
@@ -212,7 +229,7 @@ export class ThingsClient {
     const resp = await this.request("GET", `/version/1/history/${id}`);
     if (resp.status !== 200) {
       if (resp.status === 401) throw new UnauthorizedError();
-      throw new APIError(resp.status, resp.statusText, resp.headers.get("Things-Response") ?? "");
+      throw new APIError(resp.status, resp.headers.get("Things-Response"));
     }
     const h: any = await resp.json();
     return { id, latestServerIndex: intOr0(h["latest-server-index"]), loadedServerIndex: 0, latestSchemaVersion: intOr0(h["latest-schema-version"]) };
@@ -224,7 +241,7 @@ export class ThingsClient {
     const resp = await this.request("GET", `${this.accountPath()}/own-history-keys`, { headers: { Authorization: `Password ${this.password}` } });
     if (resp.status !== 200) {
       if (resp.status === 401) throw new UnauthorizedError();
-      throw new APIError(resp.status, resp.statusText, resp.headers.get("Things-Response") ?? "");
+      throw new APIError(resp.status, resp.headers.get("Things-Response"));
     }
     const keys: any = await resp.json().catch(() => []);
     return Array.isArray(keys) ? keys.map(String) : [];
@@ -234,7 +251,7 @@ export class ThingsClient {
   async items(cur: Cursor, startIndex: number): Promise<{ items: RawItem[]; hasMore: boolean }> {
     if (startIndex < 0) throw new ThingsError("start index must be non-negative");
     const resp = await this.request("GET", `/version/1/history/${cur.id}/items`, { query: { "start-index": String(startIndex) } });
-    if (resp.status !== 200) throw new APIError(resp.status, resp.statusText, resp.headers.get("Things-Response") ?? "");
+    if (resp.status !== 200) throw new APIError(resp.status, resp.headers.get("Things-Response"));
     const v: any = await resp.json();
     if (typeof v !== "object" || v === null) throw new ThingsError("decode items response");
     const rawItems = v.items ?? [];
@@ -287,7 +304,7 @@ export class ThingsClient {
     } catch (e) {
       throw new CommitUncertainError(String(e));
     }
-    if (resp.status !== 200) throw new APIError(resp.status, resp.statusText, resp.headers.get("Things-Response") ?? "");
+    if (resp.status !== 200) throw new APIError(resp.status, resp.headers.get("Things-Response"));
     let w: any;
     try {
       w = await resp.json();

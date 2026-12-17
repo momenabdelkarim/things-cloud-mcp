@@ -20,7 +20,7 @@ Never commit secrets, account IDs, emails or the Worker's workers.dev URL. `wran
 - `src/auth.ts`, `src/access.ts`: Origin check, bearer (constant time), optional Cloudflare Access JWT (RS256/JWKS, iss/aud/exp/nbf). All fail closed.
 - `src/owner.ts`: per-call credential/time-zone config inside the Durable Object; dispatches `things_diagnose`.
 - `src/policy.ts`: `READ_ONLY_TOOLS`, the only tools that exist. `WRITE_TOOLS` are never listed or dispatched.
-- `src/redact.ts`: masking of history keys (first 4 + last 4), email, password.
+- `src/redact.ts`: masking of history keys (first 4 + last 4), email, password (any length), and of every `/version/1/history/<key>` path; `errorCategory` for data-free logs. Session deep-scrubs results as well as errors; http.ts scrubs again and never forwards a Durable Object exception message.
 - `src/clock.ts`: `THINGS_TIMEZONE` and the owner's calendar date ("today").
 - `src/session.ts`, `src/things.ts`, `src/tools.ts`, `src/tools.json`, `src/diagnose.ts`: upstream engine with small commented fork changes.
 - `executor-bridge/`: the Executor app (`apps@0.0.1-beta.155`).

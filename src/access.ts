@@ -26,13 +26,17 @@ const KEYS_TTL_MS = 10 * 60_000;
 const REFETCH_MIN_INTERVAL_MS = 30_000;
 const MAX_JWKS_BYTES = 64 << 10;
 
-// Access is enabled when either variable is set, and then both must be valid:
-// a half-configured check fails closed instead of being skipped.
+// Access is enabled when either variable is present, and then both must be
+// valid: a half-configured check fails closed instead of being skipped. Only an
+// absent variable (undefined) means "off"; a variable that is set but empty or
+// whitespace is a configuration mistake (a botched `wrangler secret put`) and
+// also fails closed.
 export function accessConfig(env: AccessEnv): AccessConfigResult {
-  const team = (env.CF_ACCESS_TEAM_DOMAIN ?? "").trim();
-  const aud = (env.CF_ACCESS_AUD ?? "").trim();
-  if (!team && !aud) return { ok: true, config: null };
-  if (!team || !aud) return { ok: false, error: "CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD must be set together" };
+  const rawTeam = env.CF_ACCESS_TEAM_DOMAIN, rawAud = env.CF_ACCESS_AUD;
+  if (rawTeam === undefined && rawAud === undefined) return { ok: true, config: null };
+  const team = typeof rawTeam === "string" ? rawTeam.trim() : "";
+  const aud = typeof rawAud === "string" ? rawAud.trim() : "";
+  if (!team || !aud) return { ok: false, error: "CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD must both be set and non-empty" };
   let host = team.toLowerCase().replace(/^https:\/\//, "").replace(/\/+$/, "");
   if (!host.includes(".")) host = `${host}.cloudflareaccess.com`;
   if (!TEAM_HOST.test(host)) return { ok: false, error: "CF_ACCESS_TEAM_DOMAIN must be <team> or <team>.cloudflareaccess.com" };

@@ -5,7 +5,7 @@
 import { Session } from "./session";
 import { isReadOnlyTool } from "./policy";
 import { resolveTimeZone } from "./clock";
-import { Redactor, errorMessage } from "./redact";
+import { errorCategory } from "./redact";
 import type { ToolResponse } from "./http";
 
 export interface OwnerEnv {
@@ -44,8 +44,9 @@ export async function ownerCallTool(session: Session, env: OwnerEnv, name: strin
     }
     return await session.callTool(email, password, name, args ?? {});
   } catch (e) {
-    // Session already masks history keys in what it throws; this also covers
-    // the email and password.
-    return { error: `internal error: ${new Redactor().email(email).password(password).text(errorMessage(e))}` };
+    // An unexpected exception (not a login, sync or tool error, which Session
+    // returns already scrubbed). Its message can carry upstream text or a URL,
+    // so only a fixed category leaves the object; nothing is logged.
+    return { error: `internal error (${errorCategory(e)})` };
   }
 }

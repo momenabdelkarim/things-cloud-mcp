@@ -6,7 +6,7 @@ An [Executor](https://executor.sh) app that imports the read-only Things Worker 
   - Provider with sealed bearer / Cloudflare Access placements and `mcpHealth`.
   - One app-scoped account.
   - `mcpRouter` with `timeoutMs: 300_000` and every tool pinned as a query.
-  - `things_diagnose` requires approval; unknown tools are denied.
+  - All 10 read-only tools (`things_diagnose` included) run automatically, with no approval prompt; any unknown or future tool, write tools included, is denied.
 - `config.ts`: a placeholder URL so the app typechecks. `deploy.sh` replaces it in a temporary staged copy with `THINGS_MCP_URL`, so the real Worker URL is never committed.
 - `deploy.sh`: checks the framework version, stages, typechecks, then runs `executor apps create` / `executor apps deploy`.
 

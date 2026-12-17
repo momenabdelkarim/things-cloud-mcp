@@ -34,18 +34,33 @@ function variants(value: string): string[] {
   return [...out];
 }
 
-// Collects secrets to scrub. Values shorter than 4 characters are ignored so
-// redaction cannot garble ordinary text; real passwords and keys are longer.
+// Things Cloud history paths carry the history key, a read/write bearer
+// capability. Any key in such a path is replaced, whether or not this process
+// has ever seen it (a key from another history, a reset account, an upstream
+// error). Raw and URL-encoded ("/" as %2F) spellings.
+const HISTORY_PATH = /(\/version\/1\/history\/)[^/?#\s"'<>()\[\]{},;]+/gi;
+const HISTORY_PATH_ENCODED = /(%2Fversion%2F1%2Fhistory%2F)(?:(?!%2F)[^/?#&\s"'<>()\[\]{},;])+/gi;
+
+export function scrubHistoryPaths(s: string): string {
+  return s.replace(HISTORY_PATH, "$1[REDACTED]").replace(HISTORY_PATH_ENCODED, "$1[REDACTED]");
+}
+
+// Collects secrets to scrub. Every configured secret is redacted whatever its
+// length: a short password is still a password. Only the empty string is
+// skipped (it would match everywhere).
 export class Redactor {
   private secrets: Secret[] = [];
+  private pattern: RegExp | null = null;
+  private masks: Map<string, string> | null = null;
 
   add(value: string | null | undefined, mask: string): this {
-    if (typeof value !== "string" || value.length < 4) return this;
+    if (typeof value !== "string" || value === "") return this;
     for (const v of variants(value)) {
       if (!this.secrets.some((s) => s.value === v)) this.secrets.push({ value: v, mask });
     }
     // Longest first, so a secret that contains another is replaced whole.
     this.secrets.sort((a, b) => b.value.length - a.value.length);
+    this.pattern = null;
     return this;
   }
 
@@ -61,14 +76,24 @@ export class Redactor {
     return this.add(value, "[REDACTED]");
   }
 
+  // One pass over the input with every secret as an alternative (longest
+  // first), so a mask that was just written is never matched again by a
+  // shorter secret (a one-letter password inside "[REDACTED]").
   text(input: unknown): string {
-    let s = typeof input === "string" ? input : String(input);
-    for (const { value, mask } of this.secrets) s = s.split(value).join(mask);
-    return s;
+    const s = typeof input === "string" ? input : String(input);
+    if (this.secrets.length === 0) return scrubHistoryPaths(s);
+    if (!this.pattern) {
+      this.pattern = new RegExp(this.secrets.map((x) => x.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+      this.masks = new Map(this.secrets.map((x) => [x.value, x.mask]));
+    }
+    return scrubHistoryPaths(s.replace(this.pattern, (m) => this.masks!.get(m) ?? "[REDACTED]"));
   }
 
-  // Deep copy of a JSON value with every string (keys included) scrubbed.
+  // Deep copy of a JSON value with every string (keys included) scrubbed. The
+  // value is normalized through JSON first (Dates become strings, toJSON runs),
+  // exactly as the MCP response will serialize it, so nothing is skipped.
   json<T>(value: T): T {
+    if (value === undefined) return value;
     const walk = (v: any): any => {
       if (typeof v === "string") return this.text(v);
       if (Array.isArray(v)) return v.map(walk);
@@ -79,10 +104,19 @@ export class Redactor {
       }
       return v;
     };
-    return walk(value);
+    return walk(JSON.parse(JSON.stringify(value)));
   }
 }
 
 export function errorMessage(e: unknown): string {
   return String((e as any)?.message ?? e);
+}
+
+// A fixed, data-free label for an unexpected exception, safe to log and to
+// return across the Worker / Durable Object boundary. Never includes the
+// message, which can carry upstream text, URLs or credential material.
+export function errorCategory(e: unknown): string {
+  const name = (e as any)?.name;
+  if (typeof name === "string" && /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(name)) return name;
+  return typeof e === "object" && e !== null ? "Error" : typeof e;
 }

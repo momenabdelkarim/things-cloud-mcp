@@ -65,8 +65,8 @@ Deployed. Finish in the Executor dashboard (app "Things (read-only)"):
        - "Bearer token + Cloudflare Access service token" if the Worker is behind Access.
      The account check (mcpHealth) passes only if the Worker accepts the token
      and refuses requests without it.
-  3. Tools tab: expect 10 tools (things_*), all queries; things_diagnose asks for approval.
-  4. Connect agents through a scoped MCP connection limited to this app, ideally with
-     ?elicitation_mode=browser so the things_diagnose approval is yours to give.
+  3. Tools tab: expect 10 tools (things_*), all read-only queries that run without
+     an approval prompt; any other tool is denied.
+  4. Connect agents through a scoped MCP connection limited to this app.
 Try:  executor search --namespace things-read-only
 EOF

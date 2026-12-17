@@ -3,7 +3,7 @@
 //   1. Origin: a browser Origin header is refused unless listed in
 //      MCP_ALLOWED_ORIGINS (server-side MCP clients send none). 403.
 //   2. Configuration: MCP_BEARER_TOKEN must be set (>= 32 chars), and
-//      CF_ACCESS_TEAM_DOMAIN / CF_ACCESS_AUD must be both set or both unset.
+//      CF_ACCESS_TEAM_DOMAIN / CF_ACCESS_AUD must be both set (non-empty) or both unset.
 //      Otherwise nothing is served. 503.
 //   3. Bearer: Authorization: Bearer <MCP_BEARER_TOKEN>, compared in constant
 //      time. 401.

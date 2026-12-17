@@ -17,6 +17,9 @@ export class Fake {
   conflictNextCommit = false;
   throttleNextRead = false;
   failHistoryGet = false; // GET /version/1/history/<key> answers 500
+  // Verify (GET /version/1/account/<email>) answers this status, reason phrase
+  // and Things-Response header instead of 200.
+  failVerify: { status: number; statusText?: string; thingsResponse?: string } | null = null;
   maps: Record<string, any>[] = [];
   commits: any[] = [];
   requests: { method: string; path: string }[] = [];
@@ -42,6 +45,11 @@ export class Fake {
       if (u.pathname.startsWith("/version/1/account/")) {
         if (u.pathname.endsWith("/own-history-keys")) return authed ? send(200, [this.hid]) : send(401, {});
         if (!authed) return send(401, {});
+        if (this.failVerify) {
+          const f = this.failVerify;
+          res.writeHead(f.status, f.statusText ?? "Error", f.thingsResponse ? { "Things-Response": f.thingsResponse } : {});
+          return res.end("{}");
+        }
         return send(200, { status: "SYAccountStatusActive", "history-key": this.hid, email: this.email });
       }
       if (u.pathname.startsWith("/version/1/history/") && !u.pathname.startsWith(`/version/1/history/${this.hid}`)) return send(404, {});

@@ -660,11 +660,11 @@
       "idempotentHint": true,
       "openWorldHint": false
     },
-    "description": "Run a full diagnostic of the Things Cloud sync pipeline with a fresh client: verifies credentials, resolves the account history, paginates through the history (up to max_pages pages), rebuilds state, checks data integrity and runs query tests, and reports the server's cached cursor, time zone and mode. Returns a step-by-step report with logs, timing, warnings and errors directly in this response; nothing is stored or shared. History keys are masked (first 4 + last 4 characters), the email is masked, and no task titles or credentials are included. Slow and heavy on Things Cloud (one request per second): use it only to debug sync issues such as missing or stale tasks.",
+    "description": "Run a full diagnostic of the Things Cloud sync pipeline with a fresh client: verifies credentials, resolves the account history, paginates through the history in a fresh sample fetch (step 4, bounded by max_pages), rebuilds state, checks data integrity and runs query tests, and reports the server's cached cursor, time zone and mode. Returns a step-by-step report with logs, timing, warnings and errors directly in this response; nothing is stored or shared. History keys are masked (first 4 + last 4 characters), the email is masked, and no task titles or credentials are included. Slow and heavy on Things Cloud (one request per second): use it only to debug sync issues such as missing or stale tasks. max_pages bounds only that step-4 sample fetch. If the server has no cached task graph yet (first use, a changed credential or a replaced history), the call first runs the server's normal full sync, which max_pages does not bound and which can take as long as the first read call; server.fullSyncDuringCall reports whether that happened.",
     "inputSchema": {
       "properties": {
         "max_pages": {
-          "description": "Stop the paginated history fetch after this many pages (default 100, max 1000)",
+          "description": "Stop the step-4 sample history fetch after this many pages (default 100, max 1000). Does not bound the server's own initial full sync on a cold server.",
           "maximum": 1000,
           "minimum": 1,
           "type": "integer"

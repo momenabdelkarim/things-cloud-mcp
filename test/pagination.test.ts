@@ -4,7 +4,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { paginate, pageArgs, PAGE_DEFAULT_LIMIT, PAGE_MAX_LIMIT } from "../src/tools";
 import { encodeUUIDBytes } from "../src/things";
-import { setup, task, now } from "./fake";
+import { setup, task, now, MemStore } from "./fake";
+import { Session } from "../src/session";
 
 test("pageArgs defaults, caps and validation", () => {
   assert.deepEqual(pageArgs({}), { limit: PAGE_DEFAULT_LIMIT, offset: 0 });
@@ -83,6 +84,55 @@ test("1,000 completed to-dos: the logbook comes back 50 at a time, pages cover e
     const projLast = await session.callTool("a@b.c", "pw", "things_find_projects", { offset: 250, limit: 200 });
     assert.equal(projLast.data.returned, 10);
     assert.equal(projLast.data.hasMore, false);
+  } finally {
+    fake.stop();
+  }
+});
+
+// Regression (review finding: UUID tie-breaker). Equal indexes must page in the
+// same order whatever order the graph was loaded in, so a reload between two
+// page requests can neither repeat nor skip a task.
+test("equal-index tasks page deterministically by UUID across a store reload in a different order", async () => {
+  const { fake, store, session } = await setup();
+  try {
+    const ids = Array.from({ length: 7 }, (_, i) => uuid(100 + i));
+    const shuffled = [ids[3], ids[0], ids[6], ids[1], ids[5], ids[2], ids[4]];
+    const batch: Record<string, any> = {};
+    for (const id of shuffled) batch[id] = { t: 0, e: "Task6", p: task(`Same ${id}`, { ix: 5 }) };
+    fake.maps.push(batch);
+    // Today list too: equal startBucket / todayIndex / reference date.
+    const today = Math.floor(Date.now() / 86400000) * 86400;
+    const todayBatch: Record<string, any> = {};
+    const todayIds = Array.from({ length: 5 }, (_, i) => uuid(300 + i));
+    for (const id of [todayIds[4], todayIds[1], todayIds[3], todayIds[0], todayIds[2]]) {
+      todayBatch[id] = { t: 0, e: "Task6", p: task(`Today ${id}`, { st: 1, sr: today, tir: today, ti: 0, sb: 0, ix: 1 }) };
+    }
+    fake.maps.push(todayBatch);
+
+    const pages = async (s: Session, args: Record<string, any>) => {
+      const out: string[] = [];
+      let offset: number | null = 0;
+      while (offset !== null) {
+        const r = await s.callTool("a@b.c", "pw", "things_find_tasks", { ...args, limit: 2, offset });
+        assert.equal(r.error, undefined, r.error);
+        out.push(...r.data.items.map((t: any) => t.uuid));
+        offset = r.data.nextOffset;
+      }
+      return out;
+    };
+    const byIndex = (await pages(session, {})).filter((u) => ids.includes(u));
+    assert.deepEqual(byIndex, [...ids].sort());
+
+    // An evicted object reloads from storage, here in reverse row order.
+    const reversed = new MemStore();
+    reversed.meta = store.meta;
+    for (const [k, v] of [...store.rows].reverse()) reversed.rows.set(k, v);
+    const reloaded = new Session(reversed, fake.url);
+    assert.deepEqual((await pages(reloaded, {})).filter((u) => ids.includes(u)), byIndex);
+
+    const todayOrder = (await pages(session, { schedule: "today" })).filter((u) => todayIds.includes(u));
+    assert.deepEqual(todayOrder, [...todayIds].sort());
+    assert.deepEqual((await pages(reloaded, { schedule: "today" })).filter((u) => todayIds.includes(u)), todayOrder);
   } finally {
     fake.stop();
   }

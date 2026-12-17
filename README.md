@@ -19,14 +19,14 @@ This fork is deliberately small:
 | Things credentials | Typed into a login page, AES-GCM copies in D1 | `THINGS_EMAIL` / `THINGS_PASSWORD` Worker secrets, read only inside the Durable Object |
 | Storage | D1 (clients, codes, tokens, credentials, diagnoses) + DO SQLite | DO SQLite only (cursor + task graph) |
 | `things_diagnose` | Raw history key and task titles, stored in D1, **public at `/d/:uuid` for 7 days** | Returned only in the authenticated tool response. History keys masked (`abcd...wxyz`), email masked, no titles, no storage, no share route; `max_pages` bound |
-| History key in errors | Raw (`session.ts`, "get authoritative history …") | Masked; every error is also scrubbed for the email, password and every key seen |
+| History key in errors and results | Raw (`session.ts`, "get authoritative history …") | Masked. Every error **and every successful tool result** is deep-scrubbed for the email, password (any length) and every key seen, and any `/version/1/history/<key>` path is redacted even for a key never seen. Upstream `Things-Response` / status text is never copied into errors. Unexpected Durable Object exceptions reach the client only as a fixed `internal error` message and are logged only as an error class name |
 | "Today" | UTC date (wrong after 17:00 in Phoenix) | Calendar date in `THINGS_TIMEZONE` (IANA, validated with `Intl`) |
 | Large queries | `things_find_tasks status=completed` returns the whole logbook | `things_find_tasks` / `things_find_projects` paginate: `limit` (default 50, max 200), `offset`, plus `total`, `returned`, `hasMore` and `nextOffset` |
 | Tools | 23 (10 read, 13 write) | 10 read-only |
 | Static site, custom domain | `public/`, `thingscloudmcp.com` | Removed |
 | CPU limit | `limits.cpu_ms: 300000` | Kept (Workers Paid), for the first full sync; `./deploy.sh --free` drops it on Workers Free |
 
-The sync engine (`src/things.ts`, `src/session.ts`) is upstream's, with four changes. Keys are masked. Writes are gated. A failed save to storage now drops the in-memory graph, so the next call reloads from SQLite and catches up. `own-history-keys` now sends the `Password` header, as the Go SDK does. It is used only by `things_diagnose`.
+The sync engine (`src/things.ts`, `src/session.ts`) is upstream's, with five changes. Keys are masked. Writes are gated. Task orderings end on the UUID, so pagination is stable across reloads. A failed save to storage now drops the in-memory graph, so the next call reloads from SQLite and catches up. `own-history-keys` now sends the `Password` header, as the Go SDK does. It is used only by `things_diagnose`.
 
 ## Tools
 
@@ -41,7 +41,7 @@ The sync engine (`src/things.ts`, `src/session.ts`) is upstream's, with four cha
 | `things_find_areas` | All areas |
 | `things_find_tags` | All tags |
 | `things_debug_raw` | One task's raw Things Cloud wire fields |
-| `things_diagnose` | Walks the whole sync pipeline with a fresh client. Reports cached cursor, time zone and mode. Masked and private. Slow: about 1 request per second, `max_pages` default 100 |
+| `things_diagnose` | Walks the whole sync pipeline with a fresh client. Reports cached cursor, time zone and mode. Masked and private. Slow: about 1 request per second. `max_pages` (default 100, max 1000) bounds only the step-4 sample fetch; on a cold server (no cached graph yet, a changed credential or a replaced history) the call first runs the normal full sync, which `max_pages` does not bound, and reports `server.fullSyncDuringCall: true` |
 
 Paginated tools return `{ items, total, returned, offset, limit, hasMore, nextOffset }`. To read the next page, call again with `offset: nextOffset` while `hasMore` is true.
 
@@ -70,7 +70,7 @@ Source: `src/index.ts` (Durable Object and entry), `src/http.ts` (routes and MCP
 
 ## Setup
 
-Prerequisites: Node 20+, a Cloudflare account and `npx wrangler login`. **Workers Paid** is recommended: `limits.cpu_ms: 300000` gives the first full sync of a large history room, and Workers Free rejects that setting (API error 100328). On Free, deploy with `./deploy.sh --free`, which deploys a generated copy of `wrangler.jsonc` without `limits`. If the first sync then fails with an exceeded-CPU error, upgrade and rerun `./deploy.sh`. For the bridge you also need the [Executor](https://executor.sh) CLI (`executor apps login`).
+Prerequisites: Node 22.12+ (as `package-lock.json` requires), a Cloudflare account and `npx wrangler login`. **Workers Paid** is recommended: `limits.cpu_ms: 300000` gives the first full sync of a large history room, and Workers Free rejects that setting (API error 100328). On Free, deploy with `./deploy.sh --free`, which deploys a generated copy of `wrangler.jsonc` without `limits`. If the first sync then fails with an exceeded-CPU error, upgrade and rerun `./deploy.sh`. For the bridge you also need the [Executor](https://executor.sh) CLI (`executor apps login`).
 
 ### 1. Deploy the Worker
 
@@ -93,11 +93,11 @@ The Worker is named `things-cloud-mcp-ro`, so deploying it never replaces an exi
 
 The script reads each value from your terminal and pipes it straight into `wrangler secret put`. Nothing goes to disk, to shell history or onto the command line. It walks through:
 
-1. **`MCP_BEARER_TOKEN`**: generated with `openssl rand -hex 32`. It is copied to the clipboard or shown once, so you can paste it into Executor.
+1. **`MCP_BEARER_TOKEN`**: either typed or pasted at a hidden prompt (32+ header-safe characters), or generated with `openssl rand -hex 32` into a private `0600` file whose path is printed. It is never printed to the terminal or put on the clipboard unless you confirm "display it once". Paste it into Executor, then delete the file.
 2. **`THINGS_EMAIL`, `THINGS_PASSWORD`**: your Things Cloud login. The password prompt is hidden.
 3. **`THINGS_TIMEZONE`**: defaults to `America/Phoenix`, and is validated with `Intl`.
 4. **Optional:** `CF_ACCESS_TEAM_DOMAIN` + `CF_ACCESS_AUD`.
-5. **Optional warm-up call** (`things_find_areas`), so the slow first full sync happens now rather than on an agent's first call.
+5. **Optional warm-up call** (`things_find_areas`), so the slow first full sync happens now rather than on an agent's first call. Before any credential is sent, the URL must be exactly `https://<host name>/mcp`. `curl` runs with `--disable --globoff --proto =https --proto-redir =https`, no redirects, and gets its headers from a config on stdin, so no secret is in argv. If Cloudflare Access is on, enter a service token (`CF-Access-Client-Id` / `-Secret`, hidden) or skip the warm-up. A failed authenticated ping, a non-200 response or a tool error exits non-zero.
 
 Secrets take effect at once, with no redeploy. To set them by hand: `npx wrangler secret put <NAME>`.
 
@@ -106,7 +106,7 @@ Secrets take effect at once, with no redeploy. To set them by hand: `npx wrangle
 | `MCP_BEARER_TOKEN` | yes | At least 32 characters. `/mcp` returns 503 until it is set |
 | `THINGS_EMAIL`, `THINGS_PASSWORD` | yes, for tool calls | Things Cloud login. Tool calls fail closed until both are set |
 | `THINGS_TIMEZONE` | recommended | IANA zone for "today", upcoming and overdue. Unset means `UTC`. An invalid value fails closed |
-| `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD` | optional, both or neither | Also require a valid `Cf-Access-Jwt-Assertion`: RS256 signature against `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`, plus `iss`, `aud`, `exp` and `nbf` |
+| `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD` | optional, both (non-empty) or neither; a set-but-blank value fails closed (503) | Also require a valid `Cf-Access-Jwt-Assertion`: RS256 signature against `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`, plus `iss`, `aud`, `exp` and `nbf` |
 | `MCP_ALLOWED_ORIGINS` | optional | Comma-separated browser origins to allow. By default any request with an `Origin` header is refused |
 
 Check it by hand:
@@ -126,7 +126,7 @@ curl -s $URL/mcp -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") \
 - **One app-scoped account**, with two connect methods: "Bearer token", or "Bearer token + Cloudflare Access service token". The `hosts` + `request` placements keep the secrets sealed. Executor substitutes them only as the exact `Authorization` / `CF-Access-Client-*` headers, over HTTPS, to the Worker's host.
 - **`mcpHealth`** checks the account. The Worker must accept the account's headers and refuse the same requests without them.
 - **`timeoutMs: 300_000`**, the maximum the framework allows, so a cold first sync is not cut off at the 30 s default.
-- **Tool policy.** All 10 tools are pinned as queries. `things_diagnose` asks for approval. Any other tool the Worker might list later is denied until you add it to `READ_ONLY_TOOLS` in `executor-bridge/index.ts`.
+- **Tool policy.** All 10 tools are pinned as queries and run automatically, with no approval prompt: they are all read-only, `things_diagnose` included (slow, but it only reads and returns a masked report). Approval is reserved for genuinely destructive operations, and this server has none. Any other tool the Worker might list later, a write tool included, is denied until you add it to `READ_ONLY_TOOLS` in `executor-bridge/index.ts`.
 
 Deploy it:
 
@@ -148,7 +148,7 @@ Then, in the Executor dashboard:
 1. **App access**: keep "Only me".
 2. **Accounts**: link "Things Cloud MCP (read-only)" and paste the bearer token. The account check should pass.
 3. **Tools**: expect 10 `things_*` tools, all queries.
-4. **Connect agents** through a scoped MCP connection limited to this app. Use `?elicitation_mode=browser` so the `things_diagnose` approval is yours to give.
+4. **Connect agents** through a scoped MCP connection limited to this app.
 
 ## Hardening (recommended once it works)
 
@@ -174,9 +174,9 @@ npm run dev          # wrangler dev; put secrets in .dev.vars (gitignored)
 Tests run against an in-process fake Things Cloud and never contact the real one. They cover:
 
 - **HTTP surface** (`test/http.test.ts`): bearer fail-closed (missing, short, wrong, valid), `Origin`, Access JWT (partial config, bad signature, wrong `aud`/`iss`, expired, `nbf`, `alg`, unknown `kid`, unreachable JWKS), 404 for `/d/*` and OAuth routes, `/health`, and the exact read-only tool list.
-- **Redaction** (`test/redact.test.ts`): masked history key in the `session.ts` login error and in `things_diagnose`, owner fail-closed config, the read-only Session, and the persist-failure fix.
+- **Redaction** (`test/redact.test.ts`, `test/http.test.ts`): masked history key in the `session.ts` login error and in `things_diagnose`; unknown history keys in Durable Object exceptions, logs and Verify `Things-Response` headers; email, password and history key in successful `things_debug_raw` / `things_show_task` / `things_find_tasks` results; short credentials; owner fail-closed config, blank `CF_ACCESS_*` values, the read-only Session, and the persist-failure fix.
 - **Time zone** (`test/timezone.test.ts`): Dec 17 17:01 America/Phoenix is still Dec 17.
-- **Pagination** (`test/pagination.test.ts`): 1,000-item logbook.
+- **Pagination** (`test/pagination.test.ts`): 1,000-item logbook; equal-index tasks page in UUID order across a store reload in a different order.
 - **Upstream engine suite** (`test/session.test.ts`): kept for Phase 2, with writes enabled only in-process against the fake.
 
 ## Syncing with upstream

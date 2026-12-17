@@ -8,15 +8,16 @@
 //   service token (when the Worker sits behind Access on a custom domain).
 // - mcpHealth checks the account: the Worker must accept these headers and
 //   refuse the same requests without them (401/403).
-// - Every tool the Worker serves is pinned as a query. Anything else the Worker
-//   might list in future is denied here until it is reviewed. things_diagnose
-//   (a slow full-history walk against Things Cloud) asks for approval.
+// - Every tool the Worker serves is pinned as a query and runs without an
+//   approval prompt: all 10 are read-only (things_diagnose included: it is slow,
+//   but it reads, stores nothing and returns a masked report). Approval is kept
+//   for genuinely destructive operations, and this server has none. Anything
+//   else the Worker might list in future is denied here until it is reviewed.
 // - timeoutMs 300_000: the maximum this framework allows, so a cold first sync
 //   of a large Things history is not cut off at the 30 s default.
 
 import { bearer, defineApp, defineProvider, header, object, secrets, string, withApprovals, type Approval } from "apps";
 import { mcpHealth, mcpRouter, type OperationKinds } from "apps/mcp";
-import { always } from "apps/operations/approval";
 import { THINGS_MCP_URL } from "./config";
 
 const url = THINGS_MCP_URL;
@@ -83,10 +84,8 @@ export default defineApp({ app: { accounts: { things: thingsMcp } } }, async ({ 
     kinds,
   );
   return {
-    tools: withApprovals(remote, (_tool, name) => {
-      if (!READ_ONLY.has(name)) return deny;
-      if (name === "things_diagnose") return always();
-      return undefined;
-    }),
+    // Known read-only tools: automatic (no approval). Unknown or future tools,
+    // including any write tool: denied.
+    tools: withApprovals(remote, (_tool, name) => (READ_ONLY.has(name) ? undefined : deny)),
   };
 });

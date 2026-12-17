@@ -320,7 +320,12 @@ function recurringTemplateForEdit(task: Task, a: Args, rr: any, next: number): a
 // ---------------------------------------------------------------------------
 
 const contains = (list: string[] | null, s: string) => (list ?? []).includes(s);
-const sortByIndex = (tasks: Task[]) => tasks.sort((a, b) => a.index - b.index);
+// Fork change: every task ordering ends on the UUID, so equal indexes come back
+// in the same order whatever order the graph was loaded in (history replay or
+// a SQLite reload). Pagination across calls can then neither repeat nor skip
+// an item.
+const byUUID = (a: { uuid: string }, b: { uuid: string }) => (a.uuid < b.uuid ? -1 : a.uuid > b.uuid ? 1 : 0);
+const sortByIndex = (tasks: Task[]) => tasks.sort((a, b) => a.index - b.index || byUUID(a, b));
 const isTemplate = (t: Task) => t.repeater !== null;
 // Shells of tasks created and abandoned without typing anything. A blank title
 // with a note (a link saved from a share sheet) is a real task.
@@ -754,11 +759,11 @@ function findTasks(g: Graph, a: Args) {
     filtered.sort((x, y) => {
       if (x.startBucket !== y.startBucket) return x.startBucket - y.startBucket;
       const ti = x.todayIndexRefDate, tj = y.todayIndexRefDate;
-      if (ti === null && tj === null) return x.todayIndex - y.todayIndex;
+      if (ti === null && tj === null) return x.todayIndex - y.todayIndex || byUUID(x, y);
       if (ti === null) return 1;
       if (tj === null) return -1;
       if (ti !== tj) return tj - ti;
-      return x.todayIndex - y.todayIndex;
+      return x.todayIndex - y.todayIndex || byUUID(x, y);
     });
   } else sortByIndex(filtered);
   return paginate(filtered, page, (t) => g.toOutput(t, projected.has(t)));
@@ -858,7 +863,7 @@ function overview(g: Graph, a: Args) {
   let lookahead = getInt(a, "lookahead_days", 7);
   if (lookahead <= 0) lookahead = 7;
   const s = g.s;
-  const areaOrder = [...s.areas.values()].sort((x, y) => (x.title < y.title ? -1 : x.title > y.title ? 1 : 0));
+  const areaOrder = [...s.areas.values()].sort((x, y) => (x.title < y.title ? -1 : x.title > y.title ? 1 : byUUID(x, y)));
   const areaProjects = new Map<string, Task[]>(areaOrder.map((ar) => [ar.uuid, []]));
   const noArea: Task[] = [];
   for (const t of s.tasks.values()) {
@@ -886,7 +891,7 @@ function overview(g: Graph, a: Args) {
     if (t.deadlineDate !== null && (best === null || t.deadlineDate < best)) best = t.deadlineDate;
     return best ?? -Infinity;
   };
-  upcoming.sort((x, y) => upDate(x) - upDate(y));
+  upcoming.sort((x, y) => upDate(x) - upDate(y) || x.index - y.index || byUUID(x, y));
   return {
     tags: tagList(g),
     areas,

@@ -9,7 +9,8 @@
 #   ./setup-secrets.sh
 #
 # Steps:
-#   1. MCP_BEARER_TOKEN   (generated: 32 random bytes, hex)  -> paste into Executor
+#   1. MCP_BEARER_TOKEN   (typed hidden, or generated into a 0600 file; never
+#                          printed unless you ask)            -> paste into Executor
 #   2. THINGS_EMAIL + THINGS_PASSWORD (your Things Cloud login)
 #   3. THINGS_TIMEZONE    (IANA zone for "today", default America/Phoenix)
 #   4. CF_ACCESS_TEAM_DOMAIN + CF_ACCESS_AUD (optional Cloudflare Access check)
@@ -35,19 +36,41 @@ yes_no() { # prompt -> 0 for yes
   [[ "$a" =~ ^[Yy]([Ee][Ss])?$ ]]
 }
 
+# A bearer token is 32-512 characters of a header-safe alphabet: no spaces,
+# quotes or control characters, so it can never break out of a header line or
+# a curl config entry.
+valid_token() { [[ "$1" =~ ^[A-Za-z0-9._~+/=-]{32,512}$ ]]; }
+
 TOKEN=""
+TOKEN_FILE=""
 echo
 echo "── 1/5  MCP bearer token (MCP_BEARER_TOKEN) ──"
 echo "Every /mcp request must send 'Authorization: Bearer <token>'. Until it is set, /mcp answers 503."
-if yes_no "Generate and set a new token now? (replaces any existing token; update Executor afterwards)"; then
-  TOKEN="$(openssl rand -hex 32)"
-  put MCP_BEARER_TOKEN "$TOKEN"
-  if command -v pbcopy >/dev/null 2>&1 && yes_no "Copy it to the clipboard (instead of printing it)?"; then
-    printf '%s' "$TOKEN" | pbcopy
-    echo "  Copied. Paste it into the Executor account form (Bearer token). Clear your clipboard afterwards."
+if yes_no "Set a new token now? (replaces any existing token; update Executor afterwards)"; then
+  if yes_no "  Type or paste your own token (hidden) instead of generating one?"; then
+    read -r -s -p "  Token (hidden, 32+ characters): " TOKEN
+    echo
+    if ! valid_token "$TOKEN"; then
+      echo "  The token must be 32-512 characters of A-Z a-z 0-9 . _ ~ + / = -; nothing was set." >&2
+      TOKEN=""
+    fi
   else
-    echo "  Token (shown once; paste it into the Executor account form, then clear your scrollback):"
-    echo "  $TOKEN"
+    TOKEN="$(openssl rand -hex 32)"
+    # Written to a private file, not the terminal or the clipboard.
+    TOKEN_DIR="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/things-mcp-token.XXXXXX")"
+    TOKEN_FILE="$TOKEN_DIR/MCP_BEARER_TOKEN"
+    (umask 077 && printf '%s\n' "$TOKEN" > "$TOKEN_FILE")
+    chmod 600 "$TOKEN_FILE"
+  fi
+  if [ -n "$TOKEN" ]; then
+    put MCP_BEARER_TOKEN "$TOKEN"
+    if [ -n "$TOKEN_FILE" ]; then
+      echo "  The generated token is in $TOKEN_FILE (mode 0600, readable only by you)."
+      echo "  Paste it into the Executor account form (Bearer token), then delete it: rm -rf '$TOKEN_DIR'"
+      if yes_no "  Also display it once on this screen? (it stays in your scrollback)"; then
+        echo "  $TOKEN"
+      fi
+    fi
   fi
 fi
 
@@ -103,27 +126,84 @@ echo
 echo "── 5/5  Warm-up (optional) ──"
 echo "The first tool call downloads and parses your whole Things history (can take minutes on a big account)."
 if yes_no "Run one read-only call (things_find_areas) now so later calls are fast?"; then
-  read -r -p "  Worker /mcp URL (https://things-cloud-mcp-ro.<subdomain>.workers.dev/mcp): " URL_VALUE
+  read -r -p "  Worker /mcp URL (https://<host>/mcp): " URL_VALUE
+  # Validated before any credential is sent: https only, a plain DNS host name
+  # (no userinfo, port, spaces or control characters, nothing curl could read
+  # as an option), and exactly the /mcp path.
+  URL_RE='^https://([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}/mcp$'
+  if [ "${#URL_VALUE}" -gt 270 ] || ! [[ "$URL_VALUE" =~ $URL_RE ]]; then
+    echo "  Refusing: the URL must look like https://<host name>/mcp (HTTPS, no port, no credentials, no extra path)." >&2
+    exit 1
+  fi
   if [ -z "$TOKEN" ]; then
     read -r -s -p "  MCP bearer token (hidden): " TOKEN
     echo
   fi
-  # New secrets take a few seconds to reach every Cloudflare isolate; until then
-  # /mcp can still answer 503 server_not_configured. Wait for an authenticated ping.
-  echo "  Waiting for the new secrets to propagate…"
-  for _ in $(seq 1 30); do
-    code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL_VALUE" \
-      -H @<(printf 'Authorization: Bearer %s\nContent-Type: application/json\n' "$TOKEN") \
-      --data '{"jsonrpc":"2.0","id":0,"method":"ping"}' || true)"
-    [ "$code" = 200 ] && break
-    sleep 2
-  done
-  [ "$code" = 200 ] || echo "  /mcp still answers $code (401: wrong token; 503: secrets not live yet). Trying anyway."
-  echo "  Calling things_find_areas (waits up to 6 minutes)…"
-  curl -sS --max-time 360 -X POST "$URL_VALUE" \
-    -H @<(printf 'Authorization: Bearer %s\nContent-Type: application/json\n' "$TOKEN") \
-    --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"things_find_areas","arguments":{}}}' |
-    node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const r=JSON.parse(s);const res=r.result;if(!res){console.log("  error:",JSON.stringify(r).slice(0,300));return}if(res.isError){console.log("  tool error:",res.content[0].text.slice(0,300));return}console.log("  ✓ synced; areas:",(res.structuredContent.data||[]).length)}catch{console.log("  unexpected response:",s.slice(0,300))}})'
+  if ! valid_token "$TOKEN"; then
+    echo "  Refusing: that is not a valid MCP bearer token." >&2
+    exit 1
+  fi
+
+  # Headers go to curl through a config file on stdin (-K -), so no secret is
+  # ever in argv (visible in ps). --disable ignores ~/.curlrc; --proto and
+  # --proto-redir forbid anything but HTTPS; redirects are not followed.
+  ACCESS_ID="" ACCESS_SECRET="" SKIP_WARMUP=0
+  if yes_no "  Is the Worker behind Cloudflare Access (CF_ACCESS_* set)?"; then
+    echo "  Access needs a service token on this call (CF-Access-Client-Id / CF-Access-Client-Secret)."
+    if yes_no "  Enter the service token now? (No skips the warm-up)"; then
+      read -r -p "  CF-Access-Client-Id: " ACCESS_ID
+      read -r -s -p "  CF-Access-Client-Secret (hidden): " ACCESS_SECRET
+      echo
+      if ! [[ "$ACCESS_ID" =~ ^[A-Za-z0-9._-]{1,256}$ && "$ACCESS_SECRET" =~ ^[A-Za-z0-9._~+/=-]{1,512}$ ]]; then
+        echo "  Refusing: the Access Client Id / Secret contain unexpected characters." >&2
+        exit 1
+      fi
+    else
+      SKIP_WARMUP=1
+      echo "  Skipped. The first tool call from Executor will do the full sync instead (it may take a few minutes)."
+    fi
+  fi
+
+  if [ "$SKIP_WARMUP" = 0 ]; then
+    curl_config() {
+      printf 'header = "Authorization: Bearer %s"\n' "$TOKEN"
+      printf 'header = "Content-Type: application/json"\n'
+      if [ -n "$ACCESS_ID" ]; then
+        printf 'header = "CF-Access-Client-Id: %s"\n' "$ACCESS_ID"
+        printf 'header = "CF-Access-Client-Secret: %s"\n' "$ACCESS_SECRET"
+      fi
+    }
+    mcp_post() { # max-seconds body-file json -> prints the HTTP status, body to the file
+      curl_config | curl --disable --globoff --proto '=https' --proto-redir '=https' --max-redirs 0 \
+        -sS --max-time "$1" -K - -o "$2" -w '%{http_code}' -X POST --data "$3" -- "$URL_VALUE"
+    }
+    BODY="$(umask 077 && mktemp "${TMPDIR:-/tmp}/things-mcp-warmup.XXXXXX")"
+    trap 'rm -f "$BODY"' EXIT
+
+    # New secrets take a few seconds to reach every Cloudflare isolate; until then
+    # /mcp can still answer 503 (not configured) or 401 (old token).
+    echo "  Waiting for an authenticated ping…"
+    code=000
+    for _ in $(seq 1 30); do
+      code="$(mcp_post 15 "$BODY" '{"jsonrpc":"2.0","id":0,"method":"ping"}' 2>/dev/null)" || code=000
+      [ "$code" = 200 ] && break
+      sleep 2
+    done
+    if [ "$code" != 200 ]; then
+      echo "  Authenticated ping failed: /mcp answers HTTP $code (000: network/TLS error; 401: wrong token or Access credentials; 403: Origin refused; 503: secrets not live or misconfigured). No warm-up was run." >&2
+      exit 1
+    fi
+    echo "  Calling things_find_areas (waits up to 6 minutes)…"
+    code="$(mcp_post 360 "$BODY" '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"things_find_areas","arguments":{}}}')" || code=000
+    if [ "$code" != 200 ]; then
+      echo "  Warm-up failed: HTTP $code." >&2
+      exit 1
+    fi
+    node -e 'const fs=require("fs");let r;try{r=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{console.error("  unexpected (non-JSON) response");process.exit(1)}const res=r&&r.result;if(!res){console.error("  JSON-RPC error:",JSON.stringify(r&&r.error).slice(0,300));process.exit(1)}if(res.isError){console.error("  tool error:",String(res.content&&res.content[0]&&res.content[0].text).slice(0,300));process.exit(1)}console.log("  ✓ synced; areas:",((res.structuredContent||{}).data||[]).length)' "$BODY"
+    rm -f "$BODY"
+    trap - EXIT
+  fi
+  unset ACCESS_ID ACCESS_SECRET
 fi
 unset TOKEN
 

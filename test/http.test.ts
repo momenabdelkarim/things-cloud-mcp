@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { handleRequest, WorkerEnv, OWNER_OBJECT, MAX_BODY_BYTES } from "../src/http";
 import { READ_ONLY_TOOLS, WRITE_TOOLS } from "../src/policy";
-import { resetAccessKeyCache, AccessDeps } from "../src/access";
+import { resetAccessKeyCache, accessConfig, AccessDeps } from "../src/access";
 
 const TOKEN = "t".repeat(16) + "0123456789abcdef0123456789abcdef"; // 48 chars
 const TEAM = "myteam";
@@ -228,12 +228,52 @@ test("an object failure is reported without the Things email or password", async
     assert.equal(r.body.result.isError, true);
     for (const s of [text, ...logged]) {
       assert.ok(!s.includes(email) && !s.includes(password) && !s.includes(encodeURIComponent(email)), s);
+      assert.doesNotMatch(s, /boom/, "the raw exception message must not be forwarded or logged");
     }
-    assert.match(text, /o\*\*\*@example\.com/);
-    assert.match(text, /\[REDACTED\]/);
+    assert.match(text, /^internal error: /);
+    assert.deepEqual(logged, ["tool things_overview failed: Error"]);
   } finally {
     console.error = original;
   }
+});
+
+// Regression (review finding: history keys escaping through exceptions & logs).
+test("a Durable Object exception carrying /version/1/history/<key>/items never reaches the client or the log", async () => {
+  const unknownKey = "0b1e5c2d-77aa-4f10-9c3e-5d6f7a8b9c0d"; // never registered with any Redactor
+  const e = env({ THINGS_EMAIL: "o@example.com", THINGS_PASSWORD: "pw" }, { names: [], objects: [] }, () => {
+    const err = new TypeError(`fetch failed: GET https://cloud.culturedcode.com/version/1/history/${unknownKey}/items?start-index=0 (also %2Fversion%2F1%2Fhistory%2F${unknownKey}%2Fitems)`);
+    throw err;
+  });
+  const original = console.error;
+  const logged: string[] = [];
+  console.error = (...a: any[]) => logged.push(a.join(" "));
+  try {
+    const r = await call(rpc("tools/call", { name: "things_find_tasks", arguments: {} }), e);
+    const raw = JSON.stringify(r.body);
+    for (const s of [raw, ...logged]) {
+      assert.ok(!s.includes(unknownKey), "history key leaked: " + s);
+      assert.ok(!s.includes(unknownKey.slice(0, 8)), "history key fragment leaked: " + s);
+      assert.doesNotMatch(s, /\/version\/1\/history/);
+    }
+    assert.equal(r.body.result.isError, true);
+    assert.deepEqual(logged, ["tool things_find_tasks failed: TypeError"]);
+  } finally {
+    console.error = original;
+  }
+});
+
+test("the Worker scrubs object results too: email, password and any history path", async () => {
+  const email = "owner.person@example.com", password = "pw7";
+  const key = "4c1d2e3f-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
+  const e = env({ THINGS_EMAIL: email, THINGS_PASSWORD: password }, { names: [], objects: [] }, () => ({
+    data: [{ uuid: "a", title: `mail ${email} pw ${password}`, note: `see /version/1/history/${key}/items` }],
+  }));
+  const r = await call(rpc("tools/call", { name: "things_find_tasks", arguments: {} }), e);
+  const raw = JSON.stringify(r.body);
+  assert.ok(!raw.includes(email) && !raw.includes(password) && !raw.includes(key), raw);
+  assert.equal(r.body.result.structuredContent.data[0].title, "mail o***@example.com pw [REDACTED]");
+  assert.equal(r.body.result.structuredContent.data[0].note, "see /version/1/history/[REDACTED]/items");
+  assert.deepEqual(JSON.parse(r.body.result.content[0].text), r.body.result.structuredContent);
 });
 
 // ---------------------------------------------------------------------------
@@ -284,6 +324,26 @@ test("access: a partial or invalid Access configuration fails closed with 503", 
   ]) {
     const r = await call(rpc("tools/list", {}, { "Cf-Access-Jwt-Assertion": jwt }), env(overrides), deps);
     assert.equal(r.status, 503, JSON.stringify(overrides));
+  }
+});
+
+// Regression (review finding: blank Access env vars must fail closed).
+test("access: a configured-but-blank CF_ACCESS_* value fails closed; only unset means off", async () => {
+  assert.deepEqual(accessConfig({}), { ok: true, config: null });
+  assert.deepEqual(accessConfig({ CF_ACCESS_TEAM_DOMAIN: undefined, CF_ACCESS_AUD: undefined }), { ok: true, config: null });
+  for (const bad of [
+    { CF_ACCESS_TEAM_DOMAIN: "", CF_ACCESS_AUD: "" },
+    { CF_ACCESS_TEAM_DOMAIN: "   ", CF_ACCESS_AUD: "\t\n" },
+    { CF_ACCESS_TEAM_DOMAIN: "" },
+    { CF_ACCESS_AUD: "   " },
+    { CF_ACCESS_TEAM_DOMAIN: TEAM, CF_ACCESS_AUD: " " },
+    { CF_ACCESS_TEAM_DOMAIN: "  ", CF_ACCESS_AUD: AUD },
+  ]) {
+    assert.equal(accessConfig(bad).ok, false, JSON.stringify(bad));
+    const calls = { names: [], objects: [] };
+    const r = await call(rpc("tools/call", { name: "things_find_areas", arguments: {} }), env(bad, calls));
+    assert.equal(r.status, 503, JSON.stringify(bad));
+    assert.deepEqual(calls.names, [], "nothing may reach the object");
   }
 });
 

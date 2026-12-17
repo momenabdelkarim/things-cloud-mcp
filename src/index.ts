@@ -52,7 +52,9 @@ class SqlStore implements Store {
 
   loadState(): State {
     const state = new State();
-    for (const row of this.storage.sql.exec<{ kind: EntityKind; uuid: string; j: string }>("SELECT kind, uuid, j FROM ent ORDER BY rowid")) {
+    // Deterministic load order (rowid changes on every INSERT OR REPLACE); the
+    // read tools also sort with a UUID tie-breaker, so order never depends on it.
+    for (const row of this.storage.sql.exec<{ kind: EntityKind; uuid: string; j: string }>("SELECT kind, uuid, j FROM ent ORDER BY kind, uuid")) {
       state.mapFor(row.kind).set(row.uuid, JSON.parse(row.j));
     }
     return state;

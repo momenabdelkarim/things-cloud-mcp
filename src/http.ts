@@ -10,7 +10,7 @@
 import { authenticate, AuthEnv, jsonResponse } from "./auth";
 import { AccessDeps } from "./access";
 import { TOOL_DEFINITIONS, isReadOnlyTool } from "./policy";
-import { Redactor, errorMessage } from "./redact";
+import { Redactor, errorCategory } from "./redact";
 
 export interface ToolResponse {
   data?: any;
@@ -97,15 +97,25 @@ export function toolResult(r: ToolResponse) {
   return { content: [{ type: "text", text: JSON.stringify(structuredContent) }], structuredContent };
 }
 
+// The Durable Object already scrubs what it returns; the Worker scrubs it again
+// (email, password and every /version/1/history/<key> path) before it leaves.
+// An exception crossing the RPC boundary (object reset, storage failure,
+// overload, a bug) is never forwarded: its message can carry a request URL with
+// a history key or upstream text. The client gets a fixed message and the log
+// gets only the tool name and a data-free category.
 async function callTool(env: WorkerEnv, name: string, args: Record<string, any>) {
+  const scrub = new Redactor().email(env.THINGS_EMAIL?.trim()).password(env.THINGS_PASSWORD);
+  let r: ToolResponse;
   try {
-    return toolResult(await env.ACCOUNT.getByName(OWNER_OBJECT).callTool(name, args));
+    r = await env.ACCOUNT.getByName(OWNER_OBJECT).callTool(name, args);
   } catch (e) {
-    const scrub = new Redactor().email(env.THINGS_EMAIL).password(env.THINGS_PASSWORD);
-    const message = scrub.text(errorMessage(e));
-    console.error(`tool ${name} failed: ${message}`);
-    return toolResult({ error: `internal error: ${message}` });
+    console.error(`tool ${name} failed: ${errorCategory(e)}`);
+    return toolResult({ error: "internal error: the tool call failed; retry, or run things_diagnose" });
   }
+  const out: ToolResponse = {};
+  if (r?.error !== undefined) out.error = scrub.text(r.error);
+  else out.data = scrub.json(r?.data);
+  return toolResult(out);
 }
 
 async function mcp(req: Request, env: WorkerEnv): Promise<Response> {
