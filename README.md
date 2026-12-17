@@ -91,7 +91,7 @@ The Worker is named `things-cloud-mcp-ro`, so deploying it never replaces an exi
 ./setup-secrets.sh
 ```
 
-The script reads each value from your terminal and pipes it straight into `wrangler secret put`. Nothing goes to disk, to shell history or onto the command line. It walks through:
+The script reads each value from your terminal and pipes it straight into `wrangler secret put`. No secret goes to shell history or onto the command line. The one thing written to disk is a generated bearer token (if you choose to generate one in step 1), saved to a private `0600` file so you can paste it into Executor; delete that file afterwards. It walks through:
 
 1. **`MCP_BEARER_TOKEN`**: either typed or pasted at a hidden prompt (32+ header-safe characters), or generated with `openssl rand -hex 32` into a private `0600` file whose path is printed. It is never printed to the terminal or put on the clipboard unless you confirm "display it once". Paste it into Executor, then delete the file.
 2. **`THINGS_EMAIL`, `THINGS_PASSWORD`**: your Things Cloud login. The password prompt is hidden.

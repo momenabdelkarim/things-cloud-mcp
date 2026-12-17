@@ -52,8 +52,9 @@ class SqlStore implements Store {
 
   loadState(): State {
     const state = new State();
-    // Deterministic load order (rowid changes on every INSERT OR REPLACE); the
-    // read tools also sort with a UUID tie-breaker, so order never depends on it.
+    // Deterministic load order (rowid changes on every INSERT OR REPLACE). Map
+    // order is then by UUID, not Things' order, so every read tool sorts
+    // explicitly: tasks, checklist items, areas and tags by index, then UUID.
     for (const row of this.storage.sql.exec<{ kind: EntityKind; uuid: string; j: string }>("SELECT kind, uuid, j FROM ent ORDER BY kind, uuid")) {
       state.mapFor(row.kind).set(row.uuid, JSON.parse(row.j));
     }

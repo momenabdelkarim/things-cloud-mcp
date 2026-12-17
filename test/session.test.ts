@@ -5,7 +5,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Session } from "../src/session";
-import { AREA, TASK, now, task, setup } from "./fake";
+import { AREA, TASK, MemStore, now, task, setup } from "./fake";
+import { State } from "../src/things";
 
 const WRITES = { allowWrites: true };
 
@@ -157,6 +158,72 @@ test("an account reset (new history) is rebuilt instead of failing forever", asy
     const r = await session.callTool("a@b.c", "pw", "things_find_tasks", {});
     assert.equal(r.error, undefined, r.error);
     assert.deepEqual(r.data.items.map((t: any) => t.title), ["Recreated"]);
+  } finally {
+    fake.stop();
+  }
+});
+
+// SqlStore loads rows "ORDER BY kind, uuid", so after a Durable Object reload
+// the maps are in UUID order, not history order. Tools must sort by Things'
+// own index (UUID tie-break) to come back in the same order every time.
+class SqlOrderStore extends MemStore {
+  loadState() {
+    const s = new State();
+    for (const k of [...this.rows.keys()].sort()) {
+      const [kind, uuid] = k.split("|");
+      s.mapFor(kind as any).set(uuid, JSON.parse(this.rows.get(k)!));
+    }
+    return s;
+  }
+}
+
+test("checklist items, areas and tags keep index order (UUID tie-break) after a SQLite reload", async () => {
+  // History order, UUID order and index order all differ.
+  const { fake, store, session } = await setup({}, (f) => {
+    f.maps.push({
+      Zarea0000000000000000a: { t: 0, e: "Area3", p: { tt: "First", ix: -5 } },
+      Barea0000000000000000a: { t: 0, e: "Area3", p: { tt: "Tie B", ix: 10 } },
+      Aarea0000000000000000a: { t: 0, e: "Area3", p: { tt: "Last", ix: 20 } },
+      Carea0000000000000000a: { t: 0, e: "Area3", p: { tt: "Tie C", ix: 10 } },
+    });
+    f.maps.push({
+      Ztag00000000000000000a: { t: 0, e: "Tag4", p: { tt: "t-first", ix: 1, sh: "", pn: [] } },
+      Ytag00000000000000000a: { t: 0, e: "Tag4", p: { tt: "t-tie-Y", ix: 3, sh: "", pn: [] } },
+      Atag00000000000000000a: { t: 0, e: "Tag4", p: { tt: "t-last", ix: 9, sh: "", pn: [] } },
+      Xtag00000000000000000a: { t: 0, e: "Tag4", p: { tt: "t-tie-X", ix: 3, sh: "", pn: [] } },
+    });
+    f.maps.push({
+      Zcheck000000000000000a: { t: 0, e: "ChecklistItem3", p: { tt: "step 1", ix: 0, ss: 0, ts: [TASK], cd: now, md: now } },
+      Acheck000000000000000a: { t: 0, e: "ChecklistItem3", p: { tt: "step 3", ix: 2, ss: 0, ts: [TASK], cd: now, md: now } },
+      Ncheck000000000000000b: { t: 0, e: "ChecklistItem3", p: { tt: "step 2b", ix: 1, ss: 0, ts: [TASK], cd: now, md: now } },
+      Ncheck000000000000000a: { t: 0, e: "ChecklistItem3", p: { tt: "step 2a", ix: 1, ss: 0, ts: [TASK], cd: now, md: now } },
+    });
+  });
+  const areas = ["First", "Work", "Tie B", "Tie C", "Last"];
+  const tags = ["t-first", "t-tie-X", "t-tie-Y", "t-last"];
+  const checklist = ["step 1", "step 2a", "step 2b", "step 3"];
+  const read = async (s: Session) => {
+    const a = await s.callTool("a@b.c", "pw", "things_find_areas", {});
+    const t = await s.callTool("a@b.c", "pw", "things_find_tags", {});
+    const c = await s.callTool("a@b.c", "pw", "things_show_task", { uuid: TASK });
+    assert.equal(a.error ?? t.error ?? c.error, undefined);
+    return { areas: a.data.map((x: any) => x.title), tags: t.data.map((x: any) => x.title), checklist: c.data.checklist.map((x: any) => x.title) };
+  };
+  try {
+    assert.deepEqual(await read(session), { areas, tags, checklist });
+    const reloadedStore = Object.assign(new SqlOrderStore(), { meta: store.meta, rows: store.rows });
+    // Sanity: the reloaded maps really are in UUID order, not index order.
+    assert.deepEqual([...reloadedStore.loadState().areas.values()].map((a) => a.title), ["Work", "Last", "Tie B", "Tie C", "First"]);
+    const reloaded = new Session(reloadedStore, fake.url);
+    assert.deepEqual(await read(reloaded), { areas, tags, checklist });
+    // Rows persisted before areas/tags carried an index still load (index 0).
+    for (const k of [...reloadedStore.rows.keys()].filter((k) => k.startsWith("area|") || k.startsWith("tag|"))) {
+      const { index: _drop, ...rest } = JSON.parse(reloadedStore.rows.get(k)!);
+      reloadedStore.rows.set(k, JSON.stringify(rest));
+    }
+    const legacy = await read(new Session(reloadedStore, fake.url));
+    assert.deepEqual(legacy.areas, ["Work", "Last", "Tie B", "Tie C", "First"]); // all index 0: UUID order
+    assert.deepEqual(legacy.checklist, checklist);
   } finally {
     fake.stop();
   }

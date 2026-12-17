@@ -214,6 +214,36 @@ test("short configured credentials are always redacted, and masks are never re-m
   assert.equal(new Redactor().password("").text("unchanged"), "unchanged");
 });
 
+test("emails and history keys are masked in any casing; passwords only exactly", () => {
+  const r = new Redactor().historyKey(HISTORY_KEY).email(EMAIL).password(PASSWORD);
+  const upperKey = HISTORY_KEY.toUpperCase();
+  const mixedEmail = "Owner.Person@Example.COM";
+  const out = r.text(`key ${upperKey} mail ${mixedEmail} enc ${encodeURIComponent(mixedEmail)} pw ${PASSWORD.toLowerCase()}`);
+  assert.equal(out, `key ${MASKED_KEY} mail o***@example.com enc o***@example.com pw ${PASSWORD.toLowerCase()}`);
+  assert.ok(!out.toLowerCase().includes(HISTORY_KEY) && !out.toLowerCase().includes(EMAIL));
+  assert.deepEqual(r.json({ [upperKey]: [mixedEmail, `x${PASSWORD}x`] }), { [MASKED_KEY]: ["o***@example.com", "x[REDACTED]x"] });
+});
+
+for (const on of ["history", "items"] as const) {
+  test(`malformed JSON from the ${on} endpoint fails cleanly, with no upstream text`, async () => {
+    const SNIPPET = "LEAKY-UPSTREAM-SNIPPET";
+    const { fake, session } = await setup({}, (f) => {
+      secrets(f);
+      f.malformed = { on, body: `${SNIPPET} <html>${HISTORY_KEY}` };
+    });
+    try {
+      const r = await session.callTool(EMAIL, PASSWORD, "things_find_areas", {});
+      assert.ok(r.error, "expected an error");
+      assert.match(r.error!, new RegExp(`decode ${on} response: malformed JSON`));
+      assert.ok(!r.error!.includes(SNIPPET), "upstream text leaked: " + r.error);
+      assert.ok(!r.error!.includes("<html>"), "upstream text leaked: " + r.error);
+      assertClean(r.error!);
+    } finally {
+      fake.stop();
+    }
+  });
+}
+
 test("APIError never carries the reason phrase or an arbitrary Things-Response header", () => {
   const k = "0b1e5c2d-77aa-4f10-9c3e-5d6f7a8b9c0d";
   const e = new APIError(500, `history ${k}`);

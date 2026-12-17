@@ -122,6 +122,17 @@ function sha1(msg: Uint8Array): Uint8Array {
 
 export class ThingsError extends Error {}
 
+// Parses a Things Cloud response body. A malformed body becomes a fixed,
+// data-free error: the engine's SyntaxError message quotes the start of the
+// body, and upstream text is never copied into an error.
+async function readJSON(resp: Response, what: string): Promise<any> {
+  try {
+    return await resp.json();
+  } catch {
+    throw new ThingsError(`decode ${what} response: malformed JSON`);
+  }
+}
+
 // Fork change: upstream response text (status text, the Things-Response
 // header) is never copied into an error. Things Cloud can echo request data,
 // history keys included, in it. Only the numeric status and one of the known
@@ -231,7 +242,8 @@ export class ThingsClient {
       if (resp.status === 401) throw new UnauthorizedError();
       throw new APIError(resp.status, resp.headers.get("Things-Response"));
     }
-    const h: any = await resp.json();
+    const h: any = await readJSON(resp, "history");
+    if (typeof h !== "object" || h === null) throw new ThingsError("decode history response");
     return { id, latestServerIndex: intOr0(h["latest-server-index"]), loadedServerIndex: 0, latestSchemaVersion: intOr0(h["latest-schema-version"]) };
   }
 
@@ -252,7 +264,7 @@ export class ThingsClient {
     if (startIndex < 0) throw new ThingsError("start index must be non-negative");
     const resp = await this.request("GET", `/version/1/history/${cur.id}/items`, { query: { "start-index": String(startIndex) } });
     if (resp.status !== 200) throw new APIError(resp.status, resp.headers.get("Things-Response"));
-    const v: any = await resp.json();
+    const v: any = await readJSON(resp, "items");
     if (typeof v !== "object" || v === null) throw new ThingsError("decode items response");
     const rawItems = v.items ?? [];
     if (!Array.isArray(rawItems)) throw new ThingsError("decode items response: items is not an array");
@@ -308,8 +320,8 @@ export class ThingsClient {
     let w: any;
     try {
       w = await resp.json();
-    } catch (e) {
-      throw new CommitUncertainError(`decode commit response: ${e}`);
+    } catch {
+      throw new CommitUncertainError("decode commit response: malformed JSON");
     }
     const head = w?.["server-head-index"];
     if (head !== cur.latestServerIndex + 1) {
@@ -372,6 +384,7 @@ export interface Repeater {
 export interface Area {
   uuid: string;
   title: string;
+  index: number; // Things' manual sort position (ix)
 }
 
 export interface Tag {
@@ -379,6 +392,7 @@ export interface Tag {
   title: string;
   parentTagIDs: string[] | null;
   shortHand: string;
+  index: number; // Things' manual sort position (ix)
 }
 
 export interface ChecklistItem {
@@ -652,16 +666,18 @@ function applyChecklist(prev: ChecklistItem | undefined, uuid: string, p: any, e
 }
 
 function applyArea(prev: Area | undefined, uuid: string, p: any): Area {
-  const a: Area = prev ?? { uuid, title: "" };
+  const a: Area = prev ?? { uuid, title: "", index: 0 };
   a.uuid = uuid;
   if (has(p, "tt")) a.title = p.tt;
+  if (has(p, "ix")) a.index = p.ix;
   return a;
 }
 
 function applyTag(prev: Tag | undefined, uuid: string, p: any, enc: (ids: any) => any): Tag {
-  const t: Tag = prev ?? { uuid, title: "", parentTagIDs: null, shortHand: "" };
+  const t: Tag = prev ?? { uuid, title: "", parentTagIDs: null, shortHand: "", index: 0 };
   t.uuid = uuid;
   if (has(p, "tt")) t.title = p.tt;
+  if (has(p, "ix")) t.index = p.ix;
   if (has(p, "sh")) t.shortHand = p.sh;
   if (has(p, "pn")) t.parentTagIDs = enc(p.pn);
   return t;

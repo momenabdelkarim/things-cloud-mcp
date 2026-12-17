@@ -21,6 +21,21 @@ export function maskEmail(email: string): string {
 export interface Secret {
   value: string;
   mask: string;
+  // Matched case-insensitively: emails and history keys are the same
+  // credential in any casing (a task note can spell them differently).
+  // Passwords are case-sensitive and matched exactly.
+  ci: boolean;
+}
+
+// Regex source matching value literally; letters match in either case when ci.
+function literal(value: string, ci: boolean): string {
+  let out = "";
+  for (const ch of value) {
+    const lo = ch.toLowerCase(), up = ch.toUpperCase();
+    if (ci && lo !== up && lo.length === 1 && up.length === 1) out += `[${lo}${up}]`;
+    else out += ch.replace(/[.*+?^${}()|[\]\\/-]/g, "\\$&");
+  }
+  return out;
 }
 
 // The spellings a secret can take in an error message (raw, or URL-encoded as
@@ -52,11 +67,15 @@ export class Redactor {
   private secrets: Secret[] = [];
   private pattern: RegExp | null = null;
   private masks: Map<string, string> | null = null;
+  private ciMasks: Map<string, string> | null = null;
 
-  add(value: string | null | undefined, mask: string): this {
+  add(value: string | null | undefined, mask: string, ci = false): this {
     if (typeof value !== "string" || value === "") return this;
     for (const v of variants(value)) {
-      if (!this.secrets.some((s) => s.value === v)) this.secrets.push({ value: v, mask });
+      const same = (s: Secret) => (ci || s.ci ? s.value.toLowerCase() === v.toLowerCase() : s.value === v);
+      const dup = this.secrets.find(same);
+      if (!dup) this.secrets.push({ value: v, mask, ci });
+      else if (ci && !dup.ci) Object.assign(dup, { ci: true });
     }
     // Longest first, so a secret that contains another is replaced whole.
     this.secrets.sort((a, b) => b.value.length - a.value.length);
@@ -65,11 +84,11 @@ export class Redactor {
   }
 
   historyKey(value: string | null | undefined): this {
-    return this.add(value, typeof value === "string" ? maskSecret(value) : "[REDACTED]");
+    return this.add(value, typeof value === "string" ? maskSecret(value) : "[REDACTED]", true);
   }
 
   email(value: string | null | undefined): this {
-    return this.add(value, typeof value === "string" ? maskEmail(value) : "***");
+    return this.add(value, typeof value === "string" ? maskEmail(value) : "***", true);
   }
 
   password(value: string | null | undefined): this {
@@ -83,10 +102,11 @@ export class Redactor {
     const s = typeof input === "string" ? input : String(input);
     if (this.secrets.length === 0) return scrubHistoryPaths(s);
     if (!this.pattern) {
-      this.pattern = new RegExp(this.secrets.map((x) => x.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
-      this.masks = new Map(this.secrets.map((x) => [x.value, x.mask]));
+      this.pattern = new RegExp(this.secrets.map((x) => literal(x.value, x.ci)).join("|"), "g");
+      this.masks = new Map(this.secrets.filter((x) => !x.ci).map((x) => [x.value, x.mask]));
+      this.ciMasks = new Map(this.secrets.filter((x) => x.ci).map((x) => [x.value.toLowerCase(), x.mask]));
     }
-    return scrubHistoryPaths(s.replace(this.pattern, (m) => this.masks!.get(m) ?? "[REDACTED]"));
+    return scrubHistoryPaths(s.replace(this.pattern, (m) => this.masks!.get(m) ?? this.ciMasks!.get(m.toLowerCase()) ?? "[REDACTED]"));
   }
 
   // Deep copy of a JSON value with every string (keys included) scrubbed. The

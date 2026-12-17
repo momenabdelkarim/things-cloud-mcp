@@ -325,7 +325,12 @@ const contains = (list: string[] | null, s: string) => (list ?? []).includes(s);
 // a SQLite reload). Pagination across calls can then neither repeat nor skip
 // an item.
 const byUUID = (a: { uuid: string }, b: { uuid: string }) => (a.uuid < b.uuid ? -1 : a.uuid > b.uuid ? 1 : 0);
-const sortByIndex = (tasks: Task[]) => tasks.sort((a, b) => a.index - b.index || byUUID(a, b));
+// Things' manual order (ix), UUID tie-break. Checklist items, areas and tags
+// use it too, so they keep Things' order after a SQLite reload (which loads
+// rows by UUID). Rows persisted before areas/tags carried an index read as 0.
+type Indexed = { uuid: string; index?: number };
+const byIndex = (a: Indexed, b: Indexed) => (a.index ?? 0) - (b.index ?? 0) || byUUID(a, b);
+const sortByIndex = <T extends Indexed>(items: T[]) => items.sort(byIndex);
 const isTemplate = (t: Task) => t.repeater !== null;
 // Shells of tasks created and abandoned without typing anything. A blank title
 // with a note (a link saved from a share sheet) is a real task.
@@ -517,7 +522,7 @@ class Graph {
   }
 
   findAreaUUID(name: string): string {
-    for (const a of this.s.areas.values()) if (equalFold(a.title, name)) return a.uuid;
+    for (const a of sortByIndex([...this.s.areas.values()])) if (equalFold(a.title, name)) return a.uuid;
     return "";
   }
 
@@ -527,7 +532,7 @@ class Graph {
   }
 
   findTagUUID(name: string): string {
-    for (const t of this.s.tags.values()) if (equalFold(t.title, name)) return t.uuid;
+    for (const t of sortByIndex([...this.s.tags.values()])) if (equalFold(t.title, name)) return t.uuid;
     return "";
   }
 
@@ -800,11 +805,8 @@ function showTask(g: Graph, a: Args) {
       projected = true;
     }
     const out = g.toOutput(t, projected);
-    const checklist: any[] = [];
-    for (const c of g.s.checklist.values()) {
-      if (contains(c.taskIDs, t.uuid)) checklist.push({ uuid: c.uuid, title: c.title, status: statusString(c.status) });
-    }
-    if (checklist.length) out.checklist = checklist;
+    const items = sortByIndex([...g.s.checklist.values()].filter((c) => contains(c.taskIDs, t.uuid)));
+    if (items.length) out.checklist = items.map((c) => ({ uuid: c.uuid, title: c.title, status: statusString(c.status) }));
     return out;
   }
   throw new ToolError(`task not found: ${prefix}`);
@@ -851,7 +853,7 @@ function findHeadings(g: Graph, a: Args) {
 }
 
 function tagList(g: Graph) {
-  return [...g.s.tags.values()].map((t) => {
+  return sortByIndex([...g.s.tags.values()]).map((t) => {
     const o: any = { uuid: t.uuid, title: t.title };
     if (t.shortHand) o.shorthand = t.shortHand;
     if (t.parentTagIDs && t.parentTagIDs.length) o.parentIds = t.parentTagIDs;
@@ -1224,7 +1226,7 @@ export const HANDLERS: Record<string, Handler> = {
   things_show_project: (_c, g, a) => showProject(g, a),
   things_find_projects: (_c, g, a) => findProjects(g, a),
   things_find_headings: (_c, g, a) => findHeadings(g, a),
-  things_find_areas: (_c, g) => [...g.s.areas.values()].map((ar) => ({ uuid: ar.uuid, title: ar.title })),
+  things_find_areas: (_c, g) => sortByIndex([...g.s.areas.values()]).map((ar) => ({ uuid: ar.uuid, title: ar.title })),
   things_find_tags: (_c, g) => tagList(g),
   things_overview: (_c, g, a) => overview(g, a),
   things_create_task: createTask,

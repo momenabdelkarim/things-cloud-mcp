@@ -2,9 +2,12 @@
 # Morning setup for the read-only Things Cloud MCP Worker.
 #
 # Sets the Worker secrets with `wrangler secret put`, reading each value from
-# this terminal and piping it straight to wrangler's stdin: nothing is written
-# to disk, put in shell history or passed as a command-line argument. Every step
-# can be skipped. Secrets apply immediately; no redeploy is needed.
+# this terminal and piping it straight to wrangler's stdin: no secret is put in
+# shell history or passed as a command-line argument. The only thing written to
+# disk is a generated bearer token (step 1, if you choose to generate one),
+# saved to a private 0600 file whose path is printed so you can paste it into
+# Executor and then delete it. Every step can be skipped. Secrets apply
+# immediately; no redeploy is needed.
 #
 #   ./setup-secrets.sh
 #
@@ -39,7 +42,19 @@ yes_no() { # prompt -> 0 for yes
 # A bearer token is 32-512 characters of a header-safe alphabet: no spaces,
 # quotes or control characters, so it can never break out of a header line or
 # a curl config entry.
-valid_token() { [[ "$1" =~ ^[A-Za-z0-9._~+/=-]{32,512}$ ]]; }
+#
+# Lengths are checked with ${#1}, not a regex bound: macOS /bin/bash 3.2 uses
+# the system regcomp, whose RE_DUP_MAX is 255, so {32,512} fails to compile.
+valid_token() {
+  (( ${#1} >= 32 && ${#1} <= 512 )) && [[ "$1" =~ ^[A-Za-z0-9._~+/=-]+$ ]]
+}
+# Cloudflare Access service-token Client Id (1-256) and Client Secret (1-512).
+valid_access_id() {
+  (( ${#1} >= 1 && ${#1} <= 256 )) && [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+valid_access_secret() {
+  (( ${#1} >= 1 && ${#1} <= 512 )) && [[ "$1" =~ ^[A-Za-z0-9._~+/=-]+$ ]]
+}
 
 TOKEN=""
 TOKEN_FILE=""
@@ -154,7 +169,7 @@ if yes_no "Run one read-only call (things_find_areas) now so later calls are fas
       read -r -p "  CF-Access-Client-Id: " ACCESS_ID
       read -r -s -p "  CF-Access-Client-Secret (hidden): " ACCESS_SECRET
       echo
-      if ! [[ "$ACCESS_ID" =~ ^[A-Za-z0-9._-]{1,256}$ && "$ACCESS_SECRET" =~ ^[A-Za-z0-9._~+/=-]{1,512}$ ]]; then
+      if ! valid_access_id "$ACCESS_ID" || ! valid_access_secret "$ACCESS_SECRET"; then
         echo "  Refusing: the Access Client Id / Secret contain unexpected characters." >&2
         exit 1
       fi

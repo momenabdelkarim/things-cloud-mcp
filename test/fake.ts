@@ -17,6 +17,8 @@ export class Fake {
   conflictNextCommit = false;
   throttleNextRead = false;
   failHistoryGet = false; // GET /version/1/history/<key> answers 500
+  // GET history or items answers 200 with this non-JSON body instead.
+  malformed: { on: "history" | "items"; body: string } | null = null;
   // Verify (GET /version/1/account/<email>) answers this status, reason phrase
   // and Things-Response header instead of 200.
   failVerify: { status: number; statusText?: string; thingsResponse?: string } | null = null;
@@ -55,6 +57,10 @@ export class Fake {
       if (u.pathname.startsWith("/version/1/history/") && !u.pathname.startsWith(`/version/1/history/${this.hid}`)) return send(404, {});
       if (u.pathname === `/version/1/history/${this.hid}`) {
         if (this.failHistoryGet) return send(500, {});
+        if (this.malformed?.on === "history") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          return res.end(this.malformed.body);
+        }
         return send(200, { "latest-server-index": this.maps.length, "latest-schema-version": 301 });
       }
       if (u.pathname === `/version/1/history/${this.hid}/items`) {
@@ -62,6 +68,10 @@ export class Fake {
           this.throttleNextRead = false;
           res.writeHead(429, { "Retry-After": "1" });
           return res.end("{}");
+        }
+        if (this.malformed?.on === "items") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          return res.end(this.malformed.body);
         }
         const s = Number(u.searchParams.get("start-index"));
         return send(200, { items: this.maps.slice(s, s + 2), "current-item-index": this.current ?? this.maps.length, schema: 301 });
