@@ -218,8 +218,10 @@ export class ThingsClient {
     return { id, latestServerIndex: intOr0(h["latest-server-index"]), loadedServerIndex: 0, latestSchemaVersion: intOr0(h["latest-schema-version"]) };
   }
 
+  // Authenticated like Verify, as the Go SDK does (histories.go); without the
+  // header the endpoint refuses, so things_diagnose step 2 always warned.
   async ownHistoryKeys(): Promise<string[]> {
-    const resp = await this.request("GET", `${this.accountPath()}/own-history-keys`);
+    const resp = await this.request("GET", `${this.accountPath()}/own-history-keys`, { headers: { Authorization: `Password ${this.password}` } });
     if (resp.status !== 200) {
       if (resp.status === 401) throw new UnauthorizedError();
       throw new APIError(resp.status, resp.statusText, resp.headers.get("Things-Response") ?? "");

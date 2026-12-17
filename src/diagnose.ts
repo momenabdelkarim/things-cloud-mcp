@@ -1,7 +1,15 @@
 // things_diagnose: a read-only walk through the whole sync pipeline with a
 // fresh client, reported step by step.
+//
+// Fork changes: the report goes only to the authenticated MCP caller (no D1,
+// no public share URL). Every history key is masked (it is a read/write bearer
+// credential), the email is masked, task titles are never included, and the
+// paginated fetch stops after maxPages pages.
 
 import { State, ThingsClient, Cursor, RawItem, ymd } from "./things";
+import { maskEmail, maskSecret } from "./redact";
+
+export { maskEmail };
 
 interface Step {
   step: number;
@@ -23,13 +31,14 @@ const STEP_DEFS: [number, string, string][] = [
   [7, "query_tests", "Test basic list/query operations"],
 ];
 
-export function maskEmail(email: string): string {
-  const i = email.indexOf("@");
-  if (i <= 0) return "***";
-  return email[0] + "***@" + email.slice(i + 1);
+export interface DiagnoseOptions {
+  maxPages?: number;
+  // Called with every history key seen, so the caller can scrub them too.
+  onHistoryKey?: (key: string) => void;
 }
 
 const msg = (e: any) => String(e?.message ?? e);
+const key = maskSecret;
 const day = (sec: number) => new Date(Math.floor(sec * 1000)).toISOString().slice(0, 10);
 
 export async function diagnose(
@@ -38,7 +47,13 @@ export async function diagnose(
   endpoint: string,
   syncMain: () => Promise<{ activeTasks: number; activeProjects: number }>,
   mainCounts: () => { areas: number; tags: number },
+  options: DiagnoseOptions = {},
 ) {
+  const maxPages = options.maxPages ?? 100;
+  const seen = (k: string) => {
+    if (k) options.onHistoryKey?.(k);
+    return k;
+  };
   const steps: Step[] = [];
   const warnings: string[] = [];
   const errors: string[] = [];
@@ -81,10 +96,11 @@ export async function diagnose(
     skipFrom(2);
     return finish();
   }
+  seen(verified.historyKey);
   s1.durationMs = Date.now() - t0;
   s1.status = "pass";
-  s1.details = { accountStatus: verified.status, historyKey: verified.historyKey, email: maskEmail(verified.email) };
-  s1.log.push(`Account status: ${verified.status}`, `History key from /verify: ${verified.historyKey}`);
+  s1.details = { accountStatus: verified.status, historyKey: key(verified.historyKey), email: maskEmail(verified.email) };
+  s1.log.push(`Account status: ${verified.status}`, `History key from /verify: ${key(verified.historyKey)}`);
   steps.push(s1);
 
   // Step 2
@@ -94,8 +110,9 @@ export async function diagnose(
   let history: Cursor;
   try {
     const own = await client.verify();
+    seen(own.historyKey);
     history = await client.history(own.historyKey).catch((e) => {
-      throw new Error(`fetch authoritative history ${own.historyKey}: ${msg(e)}`);
+      throw new Error(`fetch authoritative history ${key(own.historyKey)}: ${msg(e)}`);
     });
   } catch (e) {
     s2.durationMs = Date.now() - t0;
@@ -112,6 +129,7 @@ export async function diagnose(
   let keysErr: any = null;
   try {
     keys = await client.ownHistoryKeys();
+    keys.forEach(seen);
   } catch (e) {
     keysErr = e;
     const w = `Histories() returned error: ${msg(e)}`;
@@ -129,10 +147,10 @@ export async function diagnose(
     try {
       full = await client.history(id);
     } catch (e) {
-      s2.log.push(`History ${id}: failed to fetch metadata: ${msg(e)}`);
+      s2.log.push(`History ${key(id)}: failed to fetch metadata: ${msg(e)}`);
       continue;
     }
-    const hi: any = { id: full.id, latestServerIndex: full.latestServerIndex, isOwnHistory: full.id === ownID, selected: full.id === history.id };
+    const hi: any = { id: key(full.id), latestServerIndex: full.latestServerIndex, isOwnHistory: full.id === ownID, selected: full.id === history.id };
     if (hi.isOwnHistory) ownFound = true;
     if (full.latestServerIndex > 0) {
       try {
@@ -145,14 +163,14 @@ export async function diagnose(
         }
         if (newest > -Infinity) hi.newestItemDate = day(newest);
       } catch (e) {
-        s2.log.push(`History ${full.id}: failed to peek items: ${msg(e)}`);
+        s2.log.push(`History ${key(full.id)}: failed to peek items: ${msg(e)}`);
       }
     }
     all.push(hi);
-    s2.log.push(`History ${full.id}: serverIndex=${hi.latestServerIndex}, isOwnHistory=${hi.isOwnHistory}, selected=${hi.selected}` + (hi.newestItemDate ? `, newestItemDate=${hi.newestItemDate}` : ""));
+    s2.log.push(`History ${key(full.id)}: serverIndex=${hi.latestServerIndex}, isOwnHistory=${hi.isOwnHistory}, selected=${hi.selected}` + (hi.newestItemDate ? `, newestItemDate=${hi.newestItemDate}` : ""));
   }
   if (keys.length > 0 && !ownFound) {
-    const w = `Account history key (${ownID}) not found in own-history-keys list`;
+    const w = `Account history key (${key(ownID)}) not found in own-history-keys list`;
     s2.log.push(`Warning: ${w}`);
     warnings.push(`Step 2: ${w}`);
   }
@@ -168,12 +186,12 @@ export async function diagnose(
   } else selectedIndex = history.latestServerIndex;
   s2.durationMs = Date.now() - t0;
   s2.status = "pass";
-  s2.details = { historyCount: keys.length, selectedHistory: history.id, selectedServerIndexMeta: selectedIndex, ownHistoryKey: ownID, selectedIsSameAsOwn: history.id === ownID, allHistories: all.length ? all : null };
+  s2.details = { historyCount: keys.length, selectedHistory: key(history.id), selectedServerIndexMeta: selectedIndex, ownHistoryKey: key(ownID), selectedIsSameAsOwn: history.id === ownID, allHistories: all.length ? all : null };
   if (history.id !== ownID && keys.length > 1) {
-    s2.log.push(`WARNING: Selected history ${history.id} differs from OwnHistory ${ownID} — account may have multiple sync streams`);
+    s2.log.push(`WARNING: Selected history ${key(history.id)} differs from OwnHistory ${key(ownID)} — account may have multiple sync streams`);
     warnings.push("Selected history differs from OwnHistory — multi-device account detected");
   }
-  s2.log.push(`Selected history: ${history.id} (serverIndex=${history.latestServerIndex})`);
+  s2.log.push(`Selected history: ${key(history.id)} (serverIndex=${history.latestServerIndex})`);
   steps.push(s2);
 
   // Step 3: History.Sync — re-read the head index.
@@ -207,9 +225,13 @@ export async function diagnose(
   const s4 = newStep(4);
   const items: RawItem[] = [];
   const pages: any[] = [];
-  let start = 0, pageNum = 0;
+  let start = 0, pageNum = 0, truncated = false;
   t0 = Date.now();
   for (;;) {
+    if (pageNum >= maxPages) {
+      truncated = true;
+      break;
+    }
     pageNum++;
     let page;
     try {
@@ -232,27 +254,28 @@ export async function diagnose(
     start = history.loadedServerIndex;
   }
   s4.durationMs = Date.now() - t0;
-  s4.status = "pass";
+  s4.status = truncated ? "warn" : "pass";
+  if (truncated) {
+    const w = `Stopped after max_pages=${maxPages} pages at index ${start}; later steps use a partial history`;
+    s4.log.push(`Warning: ${w}`);
+    warnings.push(`Step 4: ${w}`);
+  }
   const kinds: Record<string, number> = {};
   for (const it of items) kinds[it.e] = (kinds[it.e] ?? 0) + 1;
+  // Kind, action and creation date only: task titles never leave the server here.
   const tail = items.slice(Math.max(0, items.length - 5)).map((it) => {
     const ti: any = { kind: it.e, action: it.t };
     if (["Task6", "Task7", "Task4", "Task3", "Task"].includes(it.e) && it.p && typeof it.p === "object") {
       if (typeof it.p.cd === "number") ti.creationDate = new Date(Math.floor(it.p.cd) * 1000).toISOString().slice(0, 19) + "Z";
-      if (typeof it.p.tt === "string") {
-        const bytes = new TextEncoder().encode(it.p.tt);
-        ti.title = bytes.length > 30 ? new TextDecoder().decode(bytes.slice(0, 30)) + "..." : it.p.tt;
-      }
     }
     return ti;
   });
-  s4.details = { totalItemsFetched: items.length, paginationPages: pages.length, pages: pages.length ? pages : null, finalServerIndex: pages.length ? pages[pages.length - 1].serverIndexAfter : 0, itemTypes: kinds, tailItems: tail.length ? tail : null };
-  s4.log.push(`Total items fetched: ${items.length} across ${pages.length} pages`);
+  s4.details = { totalItemsFetched: items.length, paginationPages: pages.length, truncated, maxPages, pages: pages.length ? pages : null, finalServerIndex: pages.length ? pages[pages.length - 1].serverIndexAfter : 0, itemTypes: kinds, tailItems: tail.length ? tail : null };
+  s4.log.push(`Total items fetched: ${items.length} across ${pages.length} pages` + (truncated ? " (truncated)" : ""));
   s4.log.push(`Item types: map[${Object.keys(kinds).sort().map((k) => `${k}:${kinds[k]}`).join(" ")}]`);
   for (const ti of tail) {
     let desc = ti.kind;
     if (ti.creationDate) desc += " created=" + ti.creationDate;
-    if (ti.title) desc += " title=" + ti.title;
     s4.log.push(`Tail item: ${desc} (action=${ti.action})`);
   }
   steps.push(s4);

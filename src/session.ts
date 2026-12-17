@@ -2,10 +2,18 @@
 // lifecycle. The Durable Object in index.ts owns one Session and serializes
 // every operation on it; persistence goes through the Store interface so the
 // same code runs in tests without a Durable Object.
+//
+// Fork changes (read-only phase 1): write tools and commits are refused unless
+// the Session is built with allowWrites (tests only); history keys are masked
+// in every error; "today" follows the configured IANA time zone; a failed
+// persist drops the in-memory graph so it can never run ahead of storage.
 
 import { State, ThingsClient, Cursor, RawItem, CommitUncertainError, APIError, EntityKind, API_ENDPOINT } from "./things";
 import { runTool, Envelope, ToolError, activeCounts } from "./tools";
 import { diagnose } from "./diagnose";
+import { isReadOnlyTool } from "./policy";
+import { DEFAULT_TIME_ZONE, localToday, setTimeZone } from "./clock";
+import { Redactor, maskSecret, errorMessage } from "./redact";
 
 export interface Meta {
   cred: string; // sha256(lower(email) \0 password) of the last verified credential
@@ -19,6 +27,14 @@ export interface Store {
   save(meta: Meta, state: State, changed: { kind: EntityKind; uuid: string }[]): void;
   replaceAll(meta: Meta, state: State): void;
 }
+
+export interface SessionOptions {
+  // Phase 1 is read-only. Only the engine regression tests turn this on.
+  allowWrites?: boolean;
+  timeZone?: string;
+}
+
+export const WRITES_DISABLED = "writes are disabled: this server is read-only (phase 1)";
 
 const SYNC_DEBOUNCE_MS = 2000;
 const OUTDATED_ANCESTOR_RETRIES = 3;
@@ -35,8 +51,49 @@ export class Session {
   private lastSyncAt = 0;
   private lastWriteAt = 0;
   private chain: Promise<unknown> = Promise.resolve();
+  private historyKeys = new Set<string>(); // every key seen, for redaction
+  private timeZone: string;
+  private timeZoneSource: "env" | "default" = "default";
 
-  constructor(private store: Store, private endpoint = API_ENDPOINT) {}
+  constructor(private store: Store, private endpoint = API_ENDPOINT, private options: SessionOptions = {}) {
+    this.timeZone = options.timeZone ?? DEFAULT_TIME_ZONE;
+  }
+
+  setTimeZone(timeZone: string, source: "env" | "default" = "env"): void {
+    this.timeZone = timeZone;
+    this.timeZoneSource = source;
+  }
+
+  // Scrubs the credential, the email and every history key this session has
+  // seen from text that leaves it.
+  private redactor(email: string, password: string): Redactor {
+    const r = new Redactor().email(email.trim()).password(password);
+    if (this.meta) r.historyKey(this.meta.cursor.id);
+    for (const k of this.historyKeys) r.historyKey(k);
+    return r;
+  }
+
+  private scrubbed<T extends { data?: any; error?: string }>(email: string, password: string, run: Promise<T>): Promise<T> {
+    return run.then(
+      (r) => (r.error !== undefined ? { ...r, error: this.redactor(email, password).text(r.error) } : r),
+      (e) => {
+        throw new Error(this.redactor(email, password).text(errorMessage(e)));
+      },
+    );
+  }
+
+  // Storage failures must not leave memory ahead of the durable cursor: drop
+  // the cached graph so the next call reloads it and refetches the delta.
+  private persist(fn: () => void): void {
+    try {
+      fn();
+    } catch (e: any) {
+      this.meta = null;
+      this.state = null;
+      this.lastSyncAt = 0;
+      throw new Error(`persist: ${e?.message ?? e}`);
+    }
+  }
 
   // Every operation runs alone: cursor and graph advance atomically.
   private serialize<T>(fn: () => Promise<T>): Promise<T> {
@@ -46,7 +103,8 @@ export class Session {
   }
 
   callTool(email: string, password: string, name: string, args: Record<string, any>): Promise<{ data?: any; error?: string }> {
-    return this.serialize(async () => {
+    if (!this.options.allowWrites && !isReadOnlyTool(name)) return Promise.resolve({ error: `${WRITES_DISABLED}; tool not available: ${name}` });
+    return this.scrubbed(email, password, this.serialize(async () => {
       try {
         await this.open(email, password);
       } catch (e: any) {
@@ -58,28 +116,54 @@ export class Session {
         return { error: `sync: ${e?.message ?? e}` };
       }
       try {
+        setTimeZone(this.timeZone);
         const data = await runTool({ state: this.state!, write: (envs) => this.write(envs) }, name, args);
         return { data };
       } catch (e: any) {
         if (e instanceof ToolError) return { error: e.message };
         throw e;
       }
-    });
+    }));
   }
 
-  runDiagnose(email: string, password: string): Promise<{ data?: any; error?: string }> {
-    return this.serialize(async () => {
+  // things_diagnose: the report is returned only to the authenticated caller,
+  // never stored. Keys are masked inside diagnose(); the whole report is then
+  // scrubbed again for the email, the password and every key seen.
+  runDiagnose(email: string, password: string, opts: { maxPages?: number } = {}): Promise<{ data?: any; error?: string }> {
+    return this.scrubbed(email, password, this.serialize(async () => {
       try {
         await this.open(email, password);
       } catch (e: any) {
         return { error: `login: ${e?.message ?? e}` };
       }
-      const report = await diagnose(email.trim(), password, this.endpoint, async () => {
+      setTimeZone(this.timeZone);
+      const report: any = await diagnose(email.trim(), password, this.endpoint, async () => {
         await this.syncIfStale();
         return activeCounts(this.state!);
-      }, () => ({ areas: this.state!.areas.size, tags: this.state!.tags.size }));
-      return { data: report };
-    });
+      }, () => ({ areas: this.state?.areas.size ?? 0, tags: this.state?.tags.size ?? 0 }), {
+        maxPages: opts.maxPages,
+        onHistoryKey: (k) => this.historyKeys.add(k),
+      });
+      report.server = this.describe();
+      return { data: this.redactor(email, password).json(report) };
+    }));
+  }
+
+  // The cached graph and configuration, for things_diagnose.
+  private describe() {
+    const t = localToday();
+    const cur = this.meta?.cursor;
+    return {
+      mode: this.options.allowWrites ? "read-write" : "read-only",
+      timeZone: this.timeZone,
+      timeZoneSource: this.timeZoneSource,
+      today: `${t.y}-${String(t.m + 1).padStart(2, "0")}-${String(t.d).padStart(2, "0")}`,
+      cache: cur
+        ? { historyKey: maskSecret(cur.id), loadedServerIndex: cur.loadedServerIndex, latestServerIndex: cur.latestServerIndex, latestSchemaVersion: cur.latestSchemaVersion }
+        : null,
+      entities: this.state ? { tasks: this.state.tasks.size, areas: this.state.areas.size, tags: this.state.tags.size, checklistItems: this.state.checklist.size } : null,
+      lastSyncAt: this.lastSyncAt ? new Date(this.lastSyncAt).toISOString() : null,
+    };
   }
 
   // Binds the session to a verified credential. A credential that differs
@@ -90,6 +174,7 @@ export class Session {
     email = email.trim();
     const digest = await credentialDigest(email, password);
     if (!this.meta) this.meta = this.store.loadMeta();
+    if (this.meta?.cursor.id) this.historyKeys.add(this.meta.cursor.id);
     if (this.meta && this.meta.cred === digest) {
       if (!this.client) this.client = new ThingsClient(email, password, this.endpoint);
       if (!this.state) this.state = this.store.loadState();
@@ -97,14 +182,17 @@ export class Session {
     }
     const client = new ThingsClient(email, password, this.endpoint);
     const verified = await client.verify();
+    if (verified.historyKey) this.historyKeys.add(verified.historyKey);
+    // The history key is a read/write bearer credential: never echo it.
     const cursor = await client.history(verified.historyKey).catch((e) => {
-      throw new Error(`get authoritative history ${verified.historyKey}: ${e?.message ?? e}`);
+      throw new Error(`get authoritative history ${maskSecret(verified.historyKey)}: ${e?.message ?? e}`);
     });
     this.client = client;
     if (this.meta && this.meta.cursor.id === verified.historyKey) {
       if (!this.state) this.state = this.store.loadState();
       this.meta = { ...this.meta, cred: digest };
-      this.store.save(this.meta, this.state, []);
+      const meta = this.meta, state = this.state;
+      this.persist(() => this.store.save(meta, state, []));
       return;
     }
     await this.fullRebuild(cursor.id, digest);
@@ -133,7 +221,8 @@ export class Session {
     state.takeDirty();
     this.state = state;
     this.meta = { cred, cursor: cur };
-    this.store.replaceAll(this.meta, state);
+    const meta = this.meta;
+    this.persist(() => this.store.replaceAll(meta, state));
     this.lastSyncAt = Date.now();
   }
 
@@ -156,6 +245,7 @@ export class Session {
       const replaced = (cause instanceof APIError && cause.status === 404) || /cursor regressed/.test(String(cause?.message));
       if (!replaced) throw e;
       const verified = await this.client!.verify();
+      if (verified.historyKey) this.historyKeys.add(verified.historyKey);
       const head = await this.client!.history(verified.historyKey);
       const cur = this.meta!.cursor;
       if (verified.historyKey === cur.id && head.latestServerIndex >= cur.loadedServerIndex) throw e;
@@ -189,11 +279,14 @@ export class Session {
       }
     }
     this.meta = { ...this.meta!, cursor: cur };
-    this.store.save(this.meta, this.state!, this.state!.takeDirty());
+    const meta = this.meta, state = this.state!;
+    this.persist(() => this.store.save(meta, state, state.takeDirty()));
     return delta;
   }
 
   private async write(envs: Envelope[]): Promise<void> {
+    // Phase 1: nothing reaches Things Cloud's commit endpoint.
+    if (!this.options.allowWrites) throw new Error(WRITES_DISABLED);
     // The exact events Things Cloud will record, after a JSON round trip.
     const expected: RawItem[] = envs.map((e) => ({ uuid: e.uuid, t: e.t, e: e.e, p: JSON.parse(JSON.stringify(e.p)) }));
     for (const e of expected) if (!e.uuid) throw new Error("validate commit: item UUID is required");
@@ -235,7 +328,8 @@ export class Session {
       }
       cur.loadedServerIndex = cur.latestServerIndex;
       this.meta = { ...this.meta!, cursor: cur };
-      this.store.save(this.meta, this.state!, this.state!.takeDirty());
+      const meta = this.meta, state = this.state!;
+      this.persist(() => this.store.save(meta, state, state.takeDirty()));
       this.lastWriteAt = this.lastSyncAt = Date.now();
       return;
     }

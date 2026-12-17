@@ -446,6 +446,7 @@
       "properties": {
         "uuid": {
           "description": "Task or project UUID, or unique prefix",
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -659,9 +660,16 @@
       "idempotentHint": true,
       "openWorldHint": false
     },
-    "description": "Run a full diagnostic of the Things Cloud sync pipeline. Tests credentials, fetches history, paginates through all items, rebuilds state, checks data integrity, and runs query tests. Returns a detailed step-by-step report with logs, timing, and any warnings or errors. Use this to debug sync issues like missing or stale tasks.",
+    "description": "Run a full diagnostic of the Things Cloud sync pipeline with a fresh client: verifies credentials, resolves the account history, paginates through the history (up to max_pages pages), rebuilds state, checks data integrity and runs query tests, and reports the server's cached cursor, time zone and mode. Returns a step-by-step report with logs, timing, warnings and errors directly in this response; nothing is stored or shared. History keys are masked (first 4 + last 4 characters), the email is masked, and no task titles or credentials are included. Slow and heavy on Things Cloud (one request per second): use it only to debug sync issues such as missing or stale tasks.",
     "inputSchema": {
-      "properties": {},
+      "properties": {
+        "max_pages": {
+          "description": "Stop the paginated history fetch after this many pages (default 100, max 1000)",
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
       "required": [],
       "type": "object"
     },
@@ -677,8 +685,9 @@
               },
               "type": "array"
             },
-            "shareUrl": {
-              "type": "string"
+            "server": {
+              "description": "Cached cursor (history key masked), entity counts, time zone and mode of this server",
+              "type": "object"
             },
             "steps": {
               "type": "array"
@@ -1121,7 +1130,7 @@
       "idempotentHint": true,
       "openWorldHint": false
     },
-    "description": "List projects from Things 3 with optional filters. Returns an array of project objects, each containing uuid, title, status (pending/completed/canceled), schedule (inbox/today/tonight/anytime/someday/upcoming), and optional fields: note, scheduledDate, deadlineDate, areas, tags. Use things_show_project to see full details including headings and child tasks. Default: only pending (active) projects. Use status parameter to query completed or canceled projects.",
+    "description": "List projects from Things 3 with optional filters. Results are paginated: returns { items, total, returned, offset, limit, hasMore, nextOffset } (default 50 per page, max 200); pass offset=nextOffset to fetch the next page while hasMore is true. Each item in items is a project object containing uuid, title, status (pending/completed/canceled), schedule (inbox/today/tonight/anytime/someday/upcoming), and optional fields: note, scheduledDate, deadlineDate, areas, tags. Use things_show_project to see full details including headings and child tasks. Default: only pending (active) projects. Use status parameter to query completed or canceled projects.",
     "inputSchema": {
       "properties": {
         "area": {
@@ -1151,6 +1160,17 @@
         "in_trash": {
           "description": "When true, include trashed items in results (default false)",
           "type": "boolean"
+        },
+        "limit": {
+          "description": "Maximum projects to return in this page (default 50, max 200; larger values are capped at 200)",
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "Number of matching projects to skip (default 0). Pass the previous page's nextOffset to continue while hasMore is true",
+          "minimum": 0,
+          "type": "integer"
         },
         "schedule": {
           "description": "Filter by schedule",
@@ -1194,83 +1214,125 @@
       "additionalProperties": false,
       "properties": {
         "data": {
-          "items": {
-            "properties": {
-              "areas": {
-                "items": {
-                  "type": "object"
+          "additionalProperties": false,
+          "properties": {
+            "hasMore": {
+              "description": "True when more matching items exist after this page",
+              "type": "boolean"
+            },
+            "items": {
+              "items": {
+                "properties": {
+                  "areas": {
+                    "items": {
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "checklist": {
+                    "items": {
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "completionDate": {
+                    "type": "string"
+                  },
+                  "creationDate": {
+                    "type": "string"
+                  },
+                  "deadlineDate": {
+                    "type": "string"
+                  },
+                  "isRecurring": {
+                    "type": "boolean"
+                  },
+                  "materialized": {
+                    "type": "boolean"
+                  },
+                  "modificationDate": {
+                    "type": "string"
+                  },
+                  "note": {
+                    "type": "string"
+                  },
+                  "project": {
+                    "type": "object"
+                  },
+                  "reminderTime": {
+                    "type": "string"
+                  },
+                  "schedule": {
+                    "type": "string"
+                  },
+                  "scheduledDate": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "type": "string"
+                  },
+                  "tags": {
+                    "items": {
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "type": "string"
+                  },
+                  "uuid": {
+                    "type": "string"
+                  }
                 },
-                "type": "array"
-              },
-              "checklist": {
-                "items": {
-                  "type": "object"
-                },
-                "type": "array"
-              },
-              "completionDate": {
-                "type": "string"
-              },
-              "creationDate": {
-                "type": "string"
-              },
-              "deadlineDate": {
-                "type": "string"
-              },
-              "isRecurring": {
-                "type": "boolean"
-              },
-              "materialized": {
-                "type": "boolean"
-              },
-              "modificationDate": {
-                "type": "string"
-              },
-              "note": {
-                "type": "string"
-              },
-              "project": {
+                "required": [
+                  "uuid",
+                  "type",
+                  "title",
+                  "status",
+                  "schedule",
+                  "isRecurring"
+                ],
                 "type": "object"
               },
-              "reminderTime": {
-                "type": "string"
-              },
-              "schedule": {
-                "type": "string"
-              },
-              "scheduledDate": {
-                "type": "string"
-              },
-              "status": {
-                "type": "string"
-              },
-              "tags": {
-                "items": {
-                  "type": "object"
-                },
-                "type": "array"
-              },
-              "title": {
-                "type": "string"
-              },
-              "type": {
-                "type": "string"
-              },
-              "uuid": {
-                "type": "string"
-              }
+              "type": "array"
             },
-            "required": [
-              "uuid",
-              "type",
-              "title",
-              "status",
-              "schedule",
-              "isRecurring"
-            ],
-            "type": "object"
+            "limit": {
+              "description": "Page size used (after capping)",
+              "type": "integer"
+            },
+            "nextOffset": {
+              "description": "offset for the next page, or null when hasMore is false",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "offset": {
+              "description": "Offset of the first item in this page",
+              "type": "integer"
+            },
+            "returned": {
+              "description": "Number of items in this page",
+              "type": "integer"
+            },
+            "total": {
+              "description": "Number of items matching the filters across all pages",
+              "type": "integer"
+            }
           },
-          "type": "array"
+          "required": [
+            "items",
+            "total",
+            "returned",
+            "offset",
+            "limit",
+            "hasMore",
+            "nextOffset"
+          ],
+          "type": "object"
         }
       },
       "required": [
@@ -1339,7 +1401,7 @@
       "idempotentHint": true,
       "openWorldHint": false
     },
-    "description": "List tasks from Things 3 with optional filters. Returns an array of task objects, each containing uuid, title, status (pending/completed/canceled), schedule (inbox/today/tonight/anytime/someday/upcoming), and optional fields: note, scheduledDate, deadlineDate, reminderTime, recurrence, areas, project, tags. Use things_show_task to see full details including checklist items. Default: only active pending tasks; pending descendants of completed, canceled, or trashed containers are excluded to match Things app visibility. Use status parameter to query completed or canceled tasks. Note: schedule=today includes both regular and tonight tasks; use schedule=tonight to filter only tonight tasks. Recurring to-dos whose current occurrence was completed appear as their projected next occurrence with materialized:false; such items cannot be completed or edited until Things creates the real occurrence on next app sync.",
+    "description": "List tasks from Things 3 with optional filters. Results are paginated: returns { items, total, returned, offset, limit, hasMore, nextOffset } (default 50 per page, max 200); pass offset=nextOffset to fetch the next page while hasMore is true. Each item in items is a task object containing uuid, title, status (pending/completed/canceled), schedule (inbox/today/tonight/anytime/someday/upcoming), and optional fields: note, scheduledDate, deadlineDate, reminderTime, recurrence, areas, project, tags. Use things_show_task to see full details including checklist items. Default: only active pending tasks; pending descendants of completed, canceled, or trashed containers are excluded to match Things app visibility. Use status parameter to query completed or canceled tasks. Note: schedule=today includes both regular and tonight tasks; use schedule=tonight to filter only tonight tasks. Recurring to-dos whose current occurrence was completed appear as their projected next occurrence with materialized:false; such items cannot be completed or edited until Things creates the real occurrence on next app sync.",
     "inputSchema": {
       "properties": {
         "area": {
@@ -1369,6 +1431,17 @@
         "in_trash": {
           "description": "When true, include trashed items in results (default false)",
           "type": "boolean"
+        },
+        "limit": {
+          "description": "Maximum tasks to return in this page (default 50, max 200; larger values are capped at 200)",
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "Number of matching tasks to skip (default 0). Pass the previous page's nextOffset to continue while hasMore is true",
+          "minimum": 0,
+          "type": "integer"
         },
         "project": {
           "description": "Filter by project name (case-insensitive)",
@@ -1416,83 +1489,125 @@
       "additionalProperties": false,
       "properties": {
         "data": {
-          "items": {
-            "properties": {
-              "areas": {
-                "items": {
-                  "type": "object"
+          "additionalProperties": false,
+          "properties": {
+            "hasMore": {
+              "description": "True when more matching items exist after this page",
+              "type": "boolean"
+            },
+            "items": {
+              "items": {
+                "properties": {
+                  "areas": {
+                    "items": {
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "checklist": {
+                    "items": {
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "completionDate": {
+                    "type": "string"
+                  },
+                  "creationDate": {
+                    "type": "string"
+                  },
+                  "deadlineDate": {
+                    "type": "string"
+                  },
+                  "isRecurring": {
+                    "type": "boolean"
+                  },
+                  "materialized": {
+                    "type": "boolean"
+                  },
+                  "modificationDate": {
+                    "type": "string"
+                  },
+                  "note": {
+                    "type": "string"
+                  },
+                  "project": {
+                    "type": "object"
+                  },
+                  "reminderTime": {
+                    "type": "string"
+                  },
+                  "schedule": {
+                    "type": "string"
+                  },
+                  "scheduledDate": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "type": "string"
+                  },
+                  "tags": {
+                    "items": {
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "type": "string"
+                  },
+                  "uuid": {
+                    "type": "string"
+                  }
                 },
-                "type": "array"
-              },
-              "checklist": {
-                "items": {
-                  "type": "object"
-                },
-                "type": "array"
-              },
-              "completionDate": {
-                "type": "string"
-              },
-              "creationDate": {
-                "type": "string"
-              },
-              "deadlineDate": {
-                "type": "string"
-              },
-              "isRecurring": {
-                "type": "boolean"
-              },
-              "materialized": {
-                "type": "boolean"
-              },
-              "modificationDate": {
-                "type": "string"
-              },
-              "note": {
-                "type": "string"
-              },
-              "project": {
+                "required": [
+                  "uuid",
+                  "type",
+                  "title",
+                  "status",
+                  "schedule",
+                  "isRecurring"
+                ],
                 "type": "object"
               },
-              "reminderTime": {
-                "type": "string"
-              },
-              "schedule": {
-                "type": "string"
-              },
-              "scheduledDate": {
-                "type": "string"
-              },
-              "status": {
-                "type": "string"
-              },
-              "tags": {
-                "items": {
-                  "type": "object"
-                },
-                "type": "array"
-              },
-              "title": {
-                "type": "string"
-              },
-              "type": {
-                "type": "string"
-              },
-              "uuid": {
-                "type": "string"
-              }
+              "type": "array"
             },
-            "required": [
-              "uuid",
-              "type",
-              "title",
-              "status",
-              "schedule",
-              "isRecurring"
-            ],
-            "type": "object"
+            "limit": {
+              "description": "Page size used (after capping)",
+              "type": "integer"
+            },
+            "nextOffset": {
+              "description": "offset for the next page, or null when hasMore is false",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "offset": {
+              "description": "Offset of the first item in this page",
+              "type": "integer"
+            },
+            "returned": {
+              "description": "Number of items in this page",
+              "type": "integer"
+            },
+            "total": {
+              "description": "Number of items matching the filters across all pages",
+              "type": "integer"
+            }
           },
-          "type": "array"
+          "required": [
+            "items",
+            "total",
+            "returned",
+            "offset",
+            "limit",
+            "hasMore",
+            "nextOffset"
+          ],
+          "type": "object"
         }
       },
       "required": [
@@ -1763,6 +1878,7 @@
       "properties": {
         "uuid": {
           "description": "Task UUID or unique prefix of the UUID",
+          "minLength": 1,
           "type": "string"
         }
       },

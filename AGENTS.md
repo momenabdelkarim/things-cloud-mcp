@@ -1,33 +1,36 @@
 # AGENTS.md
 
-Things Cloud MCP: a remote, multi-user MCP server for Things 3, running as one Cloudflare Worker at https://thingscloudmcp.com. Source of truth is `apps/things-mcp` in the owner's infra monorepo; github.com/wbopan/things-cloud-mcp is its public mirror (copy changes over, then handle issues and PRs there).
+Things Cloud MCP, **single-owner read-only fork** of github.com/wbopan/things-cloud-mcp (remote `upstream`). One Cloudflare Worker, one Durable Object named `"owner"`, no OAuth, no D1, no static site. Executor reaches it through `executor-bridge/` (`mcpRouter`). See README.md for setup, the Phase 2 write blockers and the upstream sync workflow.
 
 ## Build, test, deploy
 
 ```bash
-npm install
-npm run check    # tsc + node tests against a fake Things Cloud
-npm run dev      # wrangler dev; needs .dev.vars with JWT_SECRET and CREDENTIALS_KEY
-npm run deploy   # applies D1 migrations, then wrangler deploy
+npm ci && (cd executor-bridge && npm ci)
+npm run check     # tsc (Worker) + node tests against a fake Things Cloud + strict tsc of executor-bridge/
+./deploy.sh       # check + wrangler deploy + unauthenticated smoke test
+./setup-secrets.sh  # MCP_BEARER_TOKEN, THINGS_EMAIL, THINGS_PASSWORD, THINGS_TIMEZONE, optional CF_ACCESS_*
 ```
 
-Deploying needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in the environment (where the owner keeps them is in the infra repo's notes).
+Never commit secrets, account IDs, emails or the Worker's workers.dev URL. `wrangler.jsonc` has no `account_id`; `executor-bridge/config.ts` is a placeholder and `executor-bridge/deploy.sh` writes the real URL only into a temporary staged copy.
 
 ## Layout
 
-- `src/index.ts`: Worker router, OAuth 2.1 server (D1), stateless MCP endpoint (JSON-RPC over POST /mcp, JSON responses), the `Account` Durable Object and its SQLite store.
-- `src/session.ts`: one account's sync / validate / write lifecycle.
-- `src/things.ts`: Things Cloud client, wire decoding, the in-memory task graph (`State`), date and recurrence helpers.
-- `src/tools.ts`: the 23 tool handlers; `src/tools.json`: their definitions as served by tools/list (names, descriptions, input and output schemas, annotations).
-- `src/diagnose.ts`: `things_diagnose`.
-- `src/pages.ts`: the OAuth sign-in and success pages. `public/`: landing, docs and how-it-works pages, served as static assets before the Worker runs.
-- `migrations/`: D1 schema.
+- `src/index.ts`: the `Account` Durable Object (SQLite store) and the Worker entry.
+- `src/http.ts`: routes (`POST /mcp`, `GET /health`, everything else 404) and the stateless MCP JSON-RPC handler.
+- `src/auth.ts`, `src/access.ts`: Origin check, bearer (constant time), optional Cloudflare Access JWT (RS256/JWKS, iss/aud/exp/nbf). All fail closed.
+- `src/owner.ts`: per-call credential/time-zone config inside the Durable Object; dispatches `things_diagnose`.
+- `src/policy.ts`: `READ_ONLY_TOOLS`, the only tools that exist. `WRITE_TOOLS` are never listed or dispatched.
+- `src/redact.ts`: masking of history keys (first 4 + last 4), email, password.
+- `src/clock.ts`: `THINGS_TIMEZONE` and the owner's calendar date ("today").
+- `src/session.ts`, `src/things.ts`, `src/tools.ts`, `src/tools.json`, `src/diagnose.ts`: upstream engine with small commented fork changes.
+- `executor-bridge/`: the Executor app (`apps@0.0.1-beta.155`).
 
-## State
+## Fork rules
 
-- D1 `things-mcp`: `clients` (dynamic registration), `auth_codes`, `refresh_tokens` (stored as `sha256:<hex>`), `credentials` (email to AES-GCM encrypted Things password), `diagnoses` (shared reports, 7 days).
-- One `Account` Durable Object per Things account, keyed by the lowercased email. Its SQLite holds the history cursor plus the credential digest (`meta`) and every task, area, tag and checklist item as JSON (`ent`). After an eviction the graph is reloaded from SQLite and only the delta since the cursor is fetched.
-- Secrets: `JWT_SECRET` (HS256 key, raw string bytes) and `CREDENTIALS_KEY` (base64url 32-byte AES key). Encrypted passwords use prefix `enc:v1:`, AAD `things-cloud-mcp/oauth-password/v1`, payload nonce||ciphertext. Rotating either secret signs everyone out.
+- Read-only: never add a write tool to `READ_ONLY_TOOLS`, never construct `Session` with `allowWrites` outside tests. Enabling writes is Phase 2 (README) and needs a code review, not an env flag.
+- The history key is a read/write bearer credential. Never put it, the email or the password in a tool result, error or log; use `Redactor` / `maskSecret`.
+- Things credentials come only from Worker secrets read inside the Durable Object, never from a request.
+- Do not rewrite the reverse-engineered sync loop without a real Things Cloud history to test against; document unverified behaviour in README instead.
 
 ## Safety invariants
 
@@ -56,8 +59,8 @@ Never log credentials, bearer tokens, keys or Things response bodies.
 
 ## Tools
 
-23 tools. A change to a tool updates `src/tools.json`, the handler in `src/tools.ts`, `public/docs.html` and `public/index.html` together. Every tool returns `structuredContent` as `{ "data": ... }` plus a JSON text copy; errors are `isError` results with a message.
+10 read-only tools (`src/policy.ts`). Every tool returns `structuredContent` as `{ "data": ... }` and a text block with the same JSON; errors are `isError` results. `things_find_tasks` / `things_find_projects` are paginated (`limit` default 50, max 200; `offset`; `total`, `returned`, `hasMore`, `nextOffset`). A change to a tool updates `src/tools.json` and its handler together; a new read-only tool also goes into `executor-bridge/index.ts`.
 
-## Testing against production
+## Testing
 
-Do not use the deployed MCP tools to test uncommitted code; use `npm run check` or `wrangler dev`. Production checks are read-only unless a write to a disposable account is explicitly authorized.
+Never test against a real Things account from code or CI. `npm run check` uses an in-process fake. Production checks against the deployed Worker are read-only.

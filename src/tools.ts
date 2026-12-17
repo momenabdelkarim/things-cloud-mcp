@@ -1,10 +1,16 @@
 // The 23 MCP tools. Handlers read the account's State and write through
 // Ctx.write, which validates, syncs, commits and applies (see session.ts).
 // Ported one-to-one from the Go server's main.go.
+//
+// Fork changes: only the read-only handlers are reachable (policy.ts; write
+// handlers are kept unchanged for Phase 2 and the engine tests); "today" is the
+// calendar date in THINGS_TIMEZONE (clock.ts) instead of UTC; find_tasks and
+// find_projects are paginated; show_task/debug_raw refuse an empty UUID prefix.
 
 import {
   State, Task, Repeater, newUUID, ymd, utcMidnight, isNeverending, nextOccurrenceAfter, RawItem,
 } from "./things";
+import { localToday } from "./clock";
 
 export interface Envelope {
   uuid: string;
@@ -113,13 +119,16 @@ function nowTs(): number {
   return Date.now() / 1000;
 }
 
+// Today's calendar date in the owner's time zone. Day dates are stored at
+// 00:00 UTC of the calendar day, so "today" as stored is that date's UTC
+// midnight (upstream took the UTC date of now, a day ahead every evening west
+// of UTC).
 function nowLocal(): ParsedDate["local"] {
-  const t = ymd(nowTs());
-  return t;
+  return localToday(nowTs());
 }
 
 function todayMidnightUTC(): number {
-  const t = ymd(nowTs());
+  const t = nowLocal();
   return utcMidnight(t.y, t.m, t.d);
 }
 
@@ -269,10 +278,10 @@ function newTaskCreatePayload(title: string, opts: Opts, ix: number): any {
 }
 
 function splitRecurringPayload(payload: any): { templateUUID: string; template: any; instance: any } {
-  let refSec = nowTs();
-  if (payload.tir !== null) refSec = payload.tir;
-  else if (payload.sr !== null) refSec = payload.sr;
-  const next = nextOccurrenceAfter(payload.rr as Repeater, ymd(refSec));
+  let ref = nowLocal();
+  if (payload.tir !== null) ref = ymd(payload.tir);
+  else if (payload.sr !== null) ref = ymd(payload.sr);
+  const next = nextOccurrenceAfter(payload.rr as Repeater, ref);
   if (next === null) throw new ToolError("could not compute next recurrence date");
   const templateUUID = newUUID();
   const template = { ...payload, rr: payload.rr, icsd: todayMidnightUTC(), rt: [], sr: next, tir: next, st: 1, sb: 0 };
@@ -322,7 +331,7 @@ function statusString(s: number): string {
 }
 
 function isTodayDate(sec: number): boolean {
-  const a = ymd(sec), b = ymd(nowTs());
+  const a = ymd(sec), b = nowLocal();
   return a.y === b.y && a.m === b.m && a.d === b.d;
 }
 
@@ -338,7 +347,7 @@ function scheduleString(st: number, scheduled: number | null, sb: number): strin
 const effectiveScheduled = (t: Task) => (t.todayIndexRefDate !== null ? t.todayIndexRefDate : t.scheduledDate);
 
 function todayEnd(): number {
-  const n = ymd(nowTs());
+  const n = nowLocal();
   return utcMidnight(n.y, n.m, n.d) + 86399;
 }
 
@@ -626,6 +635,29 @@ function nextTopIndexBelow(minIx: number): number {
 // Read handlers
 // ---------------------------------------------------------------------------
 
+// Pagination for list tools, so a logbook query (status=completed) can never
+// dump thousands of items at once.
+export const PAGE_DEFAULT_LIMIT = 50;
+export const PAGE_MAX_LIMIT = 200;
+
+function pageInt(a: Args, k: string, def: number, min: number): number {
+  const v = a[k];
+  if (v === undefined || v === null || v === "") return def;
+  const n = typeof v === "number" ? v : typeof v === "string" && /^\s*\d+\s*$/.test(v) ? Number(v) : NaN;
+  if (!Number.isInteger(n) || n < min) throw new ToolError(`${k} must be an integer >= ${min}`);
+  return n;
+}
+
+export function pageArgs(a: Args): { limit: number; offset: number } {
+  return { limit: Math.min(pageInt(a, "limit", PAGE_DEFAULT_LIMIT, 1), PAGE_MAX_LIMIT), offset: pageInt(a, "offset", 0, 0) };
+}
+
+export function paginate<T, U>(all: T[], page: { limit: number; offset: number }, map: (t: T) => U) {
+  const items = all.slice(page.offset, page.offset + page.limit).map(map);
+  const hasMore = page.offset + items.length < all.length;
+  return { items, total: all.length, returned: items.length, offset: page.offset, limit: page.limit, hasMore, nextOffset: hasMore ? page.offset + items.length : null };
+}
+
 function parseFilterDate(v: string): number | null {
   if (!v) return null;
   const d = parseDate(v);
@@ -700,6 +732,7 @@ function resolveNames(g: Graph, a: Args, f: ListFilters, withProject: boolean) {
 }
 
 function findTasks(g: Graph, a: Args) {
+  const page = pageArgs(a);
   const f = readFilters(a);
   const { areaUUID, projectUUID } = resolveNames(g, a, f, true);
   const inTrash = getBool(a, "in_trash");
@@ -728,10 +761,11 @@ function findTasks(g: Graph, a: Args) {
       return x.todayIndex - y.todayIndex;
     });
   } else sortByIndex(filtered);
-  return filtered.map((t) => g.toOutput(t, projected.has(t)));
+  return paginate(filtered, page, (t) => g.toOutput(t, projected.has(t)));
 }
 
 function findProjects(g: Graph, a: Args) {
+  const page = pageArgs(a);
   const f = readFilters(a);
   const { areaUUID } = resolveNames(g, a, f, false);
   const inTrash = getBool(a, "in_trash");
@@ -746,11 +780,11 @@ function findProjects(g: Graph, a: Args) {
     if (areaUUID && !contains(t.areaIDs, areaUUID)) continue;
     filtered.push(t);
   }
-  return sortByIndex(filtered).map((t) => g.toOutput(t));
+  return paginate(sortByIndex(filtered), page, (t) => g.toOutput(t));
 }
 
 function showTask(g: Graph, a: Args) {
-  const prefix = requireString(a, "uuid");
+  const prefix = requireNonEmpty(a, "uuid");
   for (let t of g.s.tasks.values()) {
     if (!t.uuid.startsWith(prefix)) continue;
     let projected = false;
@@ -871,7 +905,7 @@ function rawWire(t: Task) {
 }
 
 function debugRaw(g: Graph, a: Args) {
-  const prefix = requireString(a, "uuid");
+  const prefix = requireNonEmpty(a, "uuid");
   for (const t of g.s.tasks.values()) if (t.uuid.startsWith(prefix)) return rawWire(t);
   throw new ToolError(`task not found: ${prefix}`);
 }
